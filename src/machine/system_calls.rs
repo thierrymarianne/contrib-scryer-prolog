@@ -4519,7 +4519,16 @@ impl Machine {
                         );
 
                         // body
-                        let reader = futures::executor::block_on(resp.bytes()).unwrap().reader();
+                        let bytes = match futures::executor::block_on(resp.bytes()) {
+                            Ok(bytes) => bytes,
+                            Err(_) => {
+                                // a truncated body fails http_open/3 the same
+                                // way a failed request does
+                                self.machine_st.fail = true;
+                                return Ok(());
+                            }
+                        };
+                        let reader = bytes.reader();
 
                         let mut stream = Stream::from_http_stream(
                             AtomTable::build_with(&self.machine_st.atom_tbl, &address_string),
