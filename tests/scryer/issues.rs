@@ -150,3 +150,36 @@ fn http_open_hanging() {
             "received response with status code:200\nreceived response with status code:200\nreceived response with status code:200\nreceived response with status code:200\nreceived response with status code:200\n"
     );
 }
+
+#[test]
+#[cfg(feature = "http")]
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(miri, ignore = "it takes too long to run")]
+fn http_open_truncated_response_body_fails_cleanly() {
+    use std::io::{Read, Write};
+    // A server that announces more body than it sends: status and headers
+    // arrive, then the connection closes mid-body.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut request = [0u8; 1024];
+        let _ = socket.read(&mut request);
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\ntruncated")
+            .unwrap();
+        // dropping the socket closes the connection 991 bytes early
+    });
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async move {
+        crate::helper::load_module_test_with_input(
+            "tests-pl/http_open-truncated-body.pl",
+            format!("address(\"http://127.0.0.1:{port}/\")."),
+            "http_open_failed_cleanly\n",
+        );
+    });
+    server.join().unwrap();
+}
