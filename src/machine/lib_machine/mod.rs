@@ -123,31 +123,39 @@ impl Term {
     }
 
     /// Creates a conjunction, giving the atom `true` if empty.
-    pub fn conjunction(value: impl IntoIterator<Item = Term, IntoIter: DoubleEndedIterator>) -> Self {
+    pub fn conjunction(
+        value: impl IntoIterator<Item = Term, IntoIter: DoubleEndedIterator>,
+    ) -> Self {
         Term::try_conjunction(value).unwrap_or(Term::atom("true"))
     }
 
     /// Creates a conjunction, giving `None` if empty.
-    pub fn try_conjunction(value: impl IntoIterator<Item = Term, IntoIter: DoubleEndedIterator>) -> Option<Self> {
-        value.into_iter().rev().reduce(|acc, prev| {
-            Term::compound(",", [prev, acc])
-        })
+    pub fn try_conjunction(
+        value: impl IntoIterator<Item = Term, IntoIter: DoubleEndedIterator>,
+    ) -> Option<Self> {
+        value
+            .into_iter()
+            .rev()
+            .reduce(|acc, prev| Term::compound(",", [prev, acc]))
     }
 
     /// Creates a disjunction, giving the atom `false` if empty.
-    pub fn disjunction(value: impl IntoIterator<Item = Term, IntoIter: DoubleEndedIterator>) -> Self {
+    pub fn disjunction(
+        value: impl IntoIterator<Item = Term, IntoIter: DoubleEndedIterator>,
+    ) -> Self {
         Term::try_disjunction(value).unwrap_or(Term::atom("false"))
     }
 
     /// Creates a disjunction, giving `None` if empty.
-    pub fn try_disjunction(value: impl IntoIterator<Item = Term, IntoIter: DoubleEndedIterator>) -> Option<Self> {
-        value.into_iter().rev().reduce(|acc, prev| {
-            Term::compound(";", [prev, acc])
-        })
+    pub fn try_disjunction(
+        value: impl IntoIterator<Item = Term, IntoIter: DoubleEndedIterator>,
+    ) -> Option<Self> {
+        value
+            .into_iter()
+            .rev()
+            .reduce(|acc, prev| Term::compound(";", [prev, acc]))
     }
 }
-
-
 
 /// This is an auxiliary function to turn a count into names of anonymous variables like _A, _B,
 /// _AB, etc...
