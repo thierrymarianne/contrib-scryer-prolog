@@ -196,7 +196,7 @@ fn switch_on_term_ptr<IndexKey: Copy + Debug>(
 }
 
 impl MachineState {
-    #[inline(always)]
+    #[inline]
     pub(crate) fn switch_on_term(
         &self,
         clause_view: IndexedClauseView,

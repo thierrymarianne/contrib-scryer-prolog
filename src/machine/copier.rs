@@ -36,28 +36,28 @@ struct TrailRef {
 }
 
 impl TrailRef {
-    #[inline(always)]
+    #[inline]
     fn heap_cell(h: usize) -> Self {
         TrailRef::new()
             .with_tag(TrailRefTag::HeapCell)
             .with_val(h as u64)
     }
 
-    #[inline(always)]
+    #[inline]
     fn stack_cell(h: usize) -> Self {
         TrailRef::new()
             .with_tag(TrailRefTag::StackCell)
             .with_val(h as u64)
     }
 
-    #[inline(always)]
+    #[inline]
     fn attr_var(h: usize) -> Self {
         TrailRef::new()
             .with_tag(TrailRefTag::AttrVar)
             .with_val(h as u64)
     }
 
-    #[inline(always)]
+    #[inline]
     fn pstr_loc(h: usize) -> Self {
         TrailRef::new()
             .with_tag(TrailRefTag::PStrLoc)

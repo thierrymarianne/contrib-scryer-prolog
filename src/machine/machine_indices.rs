@@ -81,7 +81,7 @@ pub struct IndexPtr {
 }
 
 impl IndexPtr {
-    #[inline(always)]
+    #[inline]
     pub(crate) fn dynamic_undefined() -> Self {
         IndexPtr::new()
             .with_p(0)
@@ -89,7 +89,7 @@ impl IndexPtr {
             .with_tag(IndexPtrTag::DynamicUndefined)
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn undefined() -> Self {
         IndexPtr::new()
             .with_p(0)
@@ -97,7 +97,7 @@ impl IndexPtr {
             .with_tag(IndexPtrTag::Undefined)
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn dynamic_index(p: usize) -> Self {
         IndexPtr::new()
             .with_p(p as u64)
@@ -105,7 +105,7 @@ impl IndexPtr {
             .with_tag(IndexPtrTag::DynamicIndex)
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn index(p: usize) -> Self {
         IndexPtr::new()
             .with_p(p as u64)
@@ -113,12 +113,12 @@ impl IndexPtr {
             .with_tag(IndexPtrTag::Index)
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn is_undefined(&self) -> bool {
         matches!(self.tag(), IndexPtrTag::Undefined)
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn is_dynamic_undefined(&self) -> bool {
         matches!(self.tag(), IndexPtrTag::DynamicUndefined)
     }
@@ -143,28 +143,28 @@ const_assert!(std::mem::align_of::<CodeIndex>() == 4);
 const_assert!(std::mem::align_of::<CodeIndex>() == 8);
 
 impl From<CodeIndex> for HeapCellValue {
-    #[inline(always)]
+    #[inline]
     fn from(idx: CodeIndex) -> HeapCellValue {
         HeapCellValue::from(idx.0)
     }
 }
 
 impl From<CodeIndexOffset> for CodeIndex {
-    #[inline(always)]
+    #[inline]
     fn from(offset: CodeIndexOffset) -> CodeIndex {
         CodeIndex(offset)
     }
 }
 
 impl From<CodeIndex> for CodeIndexOffset {
-    #[inline(always)]
+    #[inline]
     fn from(value: CodeIndex) -> CodeIndexOffset {
         value.0
     }
 }
 
 impl From<&'_ CodeIndex> for CodeIndexOffset {
-    #[inline(always)]
+    #[inline]
     fn from(value: &'_ CodeIndex) -> CodeIndexOffset {
         value.0
     }
@@ -176,17 +176,17 @@ impl CodeIndex {
         CodeIndex(code_index_tbl.build_with(ptr))
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn default(code_index_tbl: &mut CodeIndexTable) -> Self {
         CodeIndex::new(IndexPtr::undefined(), code_index_tbl)
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn set(&self, code_index_tbl: &mut CodeIndexTable, value: IndexPtr) {
         code_index_tbl.with_entry_mut(self.0, |idx| *idx = value);
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn replace(&self, code_index_tbl: &mut CodeIndexTable, value: IndexPtr) -> IndexPtr {
         code_index_tbl.with_entry_mut(self.0, |idx| std::mem::replace(idx, value))
     }
@@ -208,7 +208,7 @@ impl VarKey {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn is_anon(&self) -> bool {
         matches!(self, VarKey::AnonVar(_))
     }
@@ -281,7 +281,7 @@ impl IndexStore {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn goal_expansion_defined(&self, key: PredicateKey, module_name: Atom) -> bool {
         let compilation_target = match module_name {
             atom!("user") => CompilationTarget::User,

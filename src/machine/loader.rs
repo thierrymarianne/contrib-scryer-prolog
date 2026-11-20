@@ -227,14 +227,14 @@ pub struct BootstrappingLoadState<'a>(pub LoadStatePayload<BootstrappingTermStre
 impl<'a> Deref for BootstrappingLoadState<'a> {
     type Target = LoadStatePayload<BootstrappingTermStream<'a>>;
 
-    #[inline(always)]
+    #[inline]
     fn deref(&self) -> &Self::Target {
         &self.0
     }
 }
 
 impl<'a> DerefMut for BootstrappingLoadState<'a> {
-    #[inline(always)]
+    #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0
     }
@@ -271,14 +271,14 @@ pub struct LiveLoadAndMachineState<'a> {
 impl<'a> Deref for LiveLoadAndMachineState<'a> {
     type Target = LiveLoadState;
 
-    #[inline(always)]
+    #[inline]
     fn deref(&self) -> &Self::Target {
         &self.load_state
     }
 }
 
 impl<'a> DerefMut for LiveLoadAndMachineState<'a> {
-    #[inline(always)]
+    #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.load_state
     }
@@ -289,7 +289,7 @@ impl<'a> LoadState<'a> for LiveLoadAndMachineState<'a> {
     type LoaderFieldType = LiveLoadAndMachineState<'a>;
     type Evacuable = TypedArenaPtr<LiveLoadState>;
 
-    #[inline(always)]
+    #[inline]
     fn new(
         machine_st: &'a mut MachineState,
         payload: LoadStatePayload<Self::TS>,
@@ -301,7 +301,7 @@ impl<'a> LoadState<'a> for LiveLoadAndMachineState<'a> {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     fn evacuate(mut loader: Loader<'a, Self>) -> Result<Self::Evacuable, SessionError> {
         if loader.payload.load_state.get_tag() != ArenaHeaderTag::Dropped {
             loader
@@ -314,12 +314,12 @@ impl<'a> LoadState<'a> for LiveLoadAndMachineState<'a> {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     fn should_drop_load_state(loader: &Loader<'a, Self>) -> bool {
         loader.payload.load_state.get_tag() == ArenaHeaderTag::LiveLoadState
     }
 
-    #[inline(always)]
+    #[inline]
     fn reset_machine(loader: &mut Loader<'a, Self>) {
         if loader.payload.load_state.get_tag() != ArenaHeaderTag::Dropped {
             loader.reset_machine();
@@ -327,12 +327,12 @@ impl<'a> LoadState<'a> for LiveLoadAndMachineState<'a> {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     fn machine_st(loader: &mut Self::LoaderFieldType) -> &mut MachineState {
         loader.machine_st
     }
 
-    #[inline(always)]
+    #[inline]
     fn err_on_builtin_overwrite(
         loader: &Loader<'a, Self>,
         key: PredicateKey,
@@ -368,7 +368,7 @@ impl<'a> LoadState<'a> for BootstrappingLoadState<'a> {
     type LoaderFieldType = BootstrappingLoadState<'a>;
     type Evacuable = CompilationTarget;
 
-    #[inline(always)]
+    #[inline]
     fn new(_: &'a mut MachineState, payload: LoadStatePayload<Self::TS>) -> Self::LoaderFieldType {
         BootstrappingLoadState(payload)
     }
@@ -386,22 +386,22 @@ impl<'a> LoadState<'a> for BootstrappingLoadState<'a> {
         Ok(loader.payload.compilation_target)
     }
 
-    #[inline(always)]
+    #[inline]
     fn should_drop_load_state(_loader: &Loader<'a, Self>) -> bool {
         true
     }
 
-    #[inline(always)]
+    #[inline]
     fn reset_machine(loader: &mut Loader<'a, Self>) {
         loader.reset_machine();
     }
 
-    #[inline(always)]
+    #[inline]
     fn machine_st(loader: &mut Self::LoaderFieldType) -> &mut MachineState {
         loader.term_stream.parser.lexer.machine_st
     }
 
-    #[inline(always)]
+    #[inline]
     fn err_on_builtin_overwrite(
         _loader: &Loader<'a, Self>,
         _key: PredicateKey,
@@ -418,14 +418,14 @@ pub struct InlineLoadState<'a> {
 impl<'a> Deref for InlineLoadState<'a> {
     type Target = LoadStatePayload<InlineTermStream>;
 
-    #[inline(always)]
+    #[inline]
     fn deref(&self) -> &Self::Target {
         &self.payload
     }
 }
 
 impl<'a> DerefMut for InlineLoadState<'a> {
-    #[inline(always)]
+    #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.payload
     }
@@ -436,7 +436,7 @@ impl<'a> LoadState<'a> for InlineLoadState<'a> {
     type LoaderFieldType = InlineLoadState<'a>;
     type Evacuable = ();
 
-    #[inline(always)]
+    #[inline]
     fn new(
         machine_st: &'a mut MachineState,
         payload: LoadStatePayload<Self::TS>,
@@ -451,20 +451,20 @@ impl<'a> LoadState<'a> for InlineLoadState<'a> {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     fn should_drop_load_state(_loader: &Loader<'a, Self>) -> bool {
         false
     }
 
-    #[inline(always)]
+    #[inline]
     fn reset_machine(_loader: &mut Loader<'a, Self>) {}
 
-    #[inline(always)]
+    #[inline]
     fn machine_st(load_state: &mut Self::LoaderFieldType) -> &mut MachineState {
         load_state.machine_st
     }
 
-    #[inline(always)]
+    #[inline]
     fn err_on_builtin_overwrite(
         _loader: &Loader<'a, Self>,
         _key: PredicateKey,

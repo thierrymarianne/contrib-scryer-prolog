@@ -376,7 +376,7 @@ impl HCValueOutputter for PrinterOutputter {
     }
 }
 
-#[inline(always)]
+#[inline]
 fn is_numbered_var(name: Atom, arity: usize) -> bool {
     arity == 1 && name == atom!("$VAR")
 }

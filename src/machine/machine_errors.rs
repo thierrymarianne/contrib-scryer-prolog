@@ -291,7 +291,7 @@ impl DomainError for ffi::Value {
     }
 }
 
-#[inline(always)]
+#[inline]
 pub(super) fn functor_stub(name: Atom, arity: usize) -> MachineStub {
     functor!(atom!("/"), [atom_as_cell(name), fixnum(arity)])
 }

@@ -501,7 +501,7 @@ impl DebrayAllocator {
         self.temp_free_list.clear();
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn get_binding(&self, var_num: usize) -> RegType {
         self.var_data.records[var_num].allocation.as_reg_type()
     }
@@ -895,7 +895,7 @@ impl Allocator for DebrayAllocator {
         self.temp_lb = arity + 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn max_reg_allocated(&self) -> usize {
         std::cmp::max(self.temp_lb, self.arg_c)
     }

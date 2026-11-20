@@ -78,7 +78,7 @@ macro_rules! push_cell {
 }
 
 impl MachineState {
-    #[inline(always)]
+    #[inline]
     fn compare(&mut self) -> CallResult {
         let stub_gen = || functor_stub(atom!("compare"), 3);
 
@@ -220,7 +220,7 @@ impl MachineState {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn check_for_interrupt(&mut self, stub: impl FnOnce() -> MachineStub) -> CallResult {
         if INTERRUPT.swap(false, atomic::Ordering::Relaxed) {
             // We have extracted control over the Tokio runtime to the calling context for enabling library use case
@@ -247,7 +247,7 @@ impl MachineState {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     fn add_instr(&mut self, a1: &ArithmeticTerm, a2: &ArithmeticTerm, t: usize) {
         let stub_gen = || functor_stub(atom!("is"), 2);
 
@@ -263,7 +263,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn sub_instr(&mut self, a1: &ArithmeticTerm, a2: &ArithmeticTerm, t: usize) {
         let stub_gen = || functor_stub(atom!("is"), 2);
 
@@ -279,7 +279,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn mul_instr(&mut self, a1: &ArithmeticTerm, a2: &ArithmeticTerm, t: usize) {
         let stub_gen = || functor_stub(atom!("is"), 2);
 
@@ -295,7 +295,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn max_instr(&mut self, a1: &ArithmeticTerm, a2: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let n2 = try_or_throw!(self, self.get_number(a2), return);
@@ -306,7 +306,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn min_instr(&mut self, a1: &ArithmeticTerm, a2: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let n2 = try_or_throw!(self, self.get_number(a2), return);
@@ -317,7 +317,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn int_pow_instr(&mut self, a1: &ArithmeticTerm, a2: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let n2 = try_or_throw!(self, self.get_number(a2), return);
@@ -328,7 +328,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn gcd_instr(&mut self, a1: &ArithmeticTerm, a2: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let n2 = try_or_throw!(self, self.get_number(a2), return);
@@ -339,7 +339,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn pow_instr(&mut self, a1: &ArithmeticTerm, a2: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let n2 = try_or_throw!(self, self.get_number(a2), return);
@@ -350,7 +350,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn rdiv_instr(&mut self, a1: &ArithmeticTerm, a2: &ArithmeticTerm, t: usize) {
         let stub_gen = || functor_stub(atom!("(rdiv)"), 2);
 
@@ -366,7 +366,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn int_floor_div_instr(&mut self, a1: &ArithmeticTerm, a2: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let n2 = try_or_throw!(self, self.get_number(a2), return);
@@ -377,7 +377,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn idiv_instr(&mut self, a1: &ArithmeticTerm, a2: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let n2 = try_or_throw!(self, self.get_number(a2), return);
@@ -388,7 +388,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn abs_instr(&mut self, a1: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
 
@@ -397,7 +397,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn sign_instr(&mut self, a1: &ArithmeticTerm, t: usize) {
         let n = try_or_throw!(self, self.get_number(a1), return);
         let value = n.sign();
@@ -406,7 +406,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn neg_instr(&mut self, a1: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let value = neg(n1, &mut self.arena);
@@ -415,7 +415,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn bitwise_complement_instr(&mut self, a1: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let value = try_or_throw_gen!(self, bitwise_complement(n1, &mut self.arena));
@@ -424,7 +424,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn div_instr(&mut self, a1: &ArithmeticTerm, a2: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let n2 = try_or_throw!(self, self.get_number(a2), return);
@@ -434,7 +434,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn shr_instr(&mut self, a1: &ArithmeticTerm, a2: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let n2 = try_or_throw!(self, self.get_number(a2), return);
@@ -445,7 +445,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn shl_instr(&mut self, a1: &ArithmeticTerm, a2: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let n2 = try_or_throw!(self, self.get_number(a2), return);
@@ -456,7 +456,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn xor_instr(&mut self, a1: &ArithmeticTerm, a2: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let n2 = try_or_throw!(self, self.get_number(a2), return);
@@ -467,7 +467,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn and_instr(&mut self, a1: &ArithmeticTerm, a2: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let n2 = try_or_throw!(self, self.get_number(a2), return);
@@ -478,7 +478,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn or_instr(&mut self, a1: &ArithmeticTerm, a2: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let n2 = try_or_throw!(self, self.get_number(a2), return);
@@ -489,7 +489,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn mod_instr(&mut self, a1: &ArithmeticTerm, a2: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let n2 = try_or_throw!(self, self.get_number(a2), return);
@@ -500,7 +500,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn rem_instr(&mut self, a1: &ArithmeticTerm, a2: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let n2 = try_or_throw!(self, self.get_number(a2), return);
@@ -511,7 +511,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn cos_instr(&mut self, a1: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let value = Number::Float(OrderedFloat(try_or_throw_gen!(self, cos(n1))));
@@ -520,7 +520,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn sin_instr(&mut self, a1: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let value = Number::Float(OrderedFloat(try_or_throw_gen!(self, sin(n1))));
@@ -529,7 +529,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn tan_instr(&mut self, a1: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let value = Number::Float(OrderedFloat(try_or_throw_gen!(self, tan(n1))));
@@ -538,7 +538,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn sqrt_instr(&mut self, a1: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let value = Number::Float(OrderedFloat(try_or_throw_gen!(self, sqrt(n1))));
@@ -547,7 +547,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn log_instr(&mut self, a1: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let value = Number::Float(OrderedFloat(try_or_throw_gen!(self, log(n1))));
@@ -556,7 +556,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn exp_instr(&mut self, a1: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let value = Number::Float(OrderedFloat(try_or_throw_gen!(self, exp(n1))));
@@ -565,7 +565,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn acos_instr(&mut self, a1: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let value = Number::Float(OrderedFloat(try_or_throw_gen!(self, acos(n1))));
@@ -574,7 +574,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn asin_instr(&mut self, a1: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let value = Number::Float(OrderedFloat(try_or_throw_gen!(self, asin(n1))));
@@ -583,7 +583,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn atan_instr(&mut self, a1: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let value = Number::Float(OrderedFloat(try_or_throw_gen!(self, atan(n1))));
@@ -592,7 +592,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn atan2_instr(&mut self, a1: &ArithmeticTerm, a2: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let n2 = try_or_throw!(self, self.get_number(a2), return);
@@ -603,7 +603,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn float_instr(&mut self, a1: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let value = Number::Float(OrderedFloat(try_or_throw_gen!(self, float(n1))));
@@ -612,7 +612,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn truncate_instr(&mut self, a1: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
 
@@ -621,7 +621,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn round_instr(&mut self, a1: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let value = try_or_throw_gen!(self, round(n1, &mut self.arena));
@@ -630,7 +630,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn ceiling_instr(&mut self, a1: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
 
@@ -639,7 +639,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn floor_instr(&mut self, a1: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
 
@@ -648,7 +648,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn float_fractional_part_instr(&mut self, a1: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
 
@@ -661,7 +661,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn float_integer_part_instr(&mut self, a1: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
 
@@ -674,14 +674,14 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn plus_instr(&mut self, a1: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         self.heap[self.s_offset + t] = HeapCellValue::from((n1, &mut self.arena));
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn get_level_instr(&mut self, r: RegType) {
         let b0 = self.b0;
         self[r] = fixnum_as_cell!(
@@ -691,7 +691,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn get_prev_level_instr(&mut self, r: RegType) {
         let prev_b = self.stack.index_or_frame(self.b).prelude.b;
 
@@ -702,7 +702,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn get_cut_point_instr(&mut self, r: RegType) {
         self[r] = fixnum_as_cell!(
             /* FIXME this is not safe */
@@ -711,13 +711,13 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn get_constant_instr(&mut self, c: HeapCellValue, r: RegType) {
         unify!(self, self[r], c);
         step_or_fail!(self, self.p += 1);
     }
 
-    #[inline(always)]
+    #[inline]
     fn get_list_instr(&mut self, r: RegType) {
         let deref_v = self.deref(self[r]);
         let store_v = self.store(deref_v);
@@ -761,7 +761,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn get_partial_string_instr(&mut self, string: &str, r: RegType) {
         self.heap[0] = self[r];
 
@@ -907,7 +907,7 @@ impl MachineState {
         step_or_fail!(self, self.p += 1);
     }
 
-    #[inline(always)]
+    #[inline]
     fn get_structure_instr(&mut self, name: Atom, arity: usize, r: RegType) {
         let deref_v = self.deref(self[r]);
         let store_v = self.store(deref_v);
@@ -948,13 +948,13 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn get_variable_instr(&mut self, norm: RegType, arg: usize) {
         self[norm] = self.registers[arg];
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn get_value_instr(&mut self, norm: RegType, arg: usize) {
         let norm_addr = self[norm];
         let reg_addr = self.registers[arg];
@@ -969,7 +969,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn unify_constant_instr(&mut self, v: HeapCellValue) {
         match self.mode {
             MachineMode::Read => {
@@ -991,7 +991,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn unify_local_value_instr(&mut self, r: RegType) {
         match self.mode {
             MachineMode::Read => {
@@ -1028,7 +1028,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn unify_variable_instr(&mut self, r: RegType) {
         match self.mode {
             MachineMode::Read => {
@@ -1046,7 +1046,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn unify_value_instr(&mut self, r: RegType) {
         match self.mode {
             MachineMode::Read => {
@@ -1084,7 +1084,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn unify_void_instr(&mut self, n: usize) {
         match self.mode {
             MachineMode::Read => match &self.s {
@@ -1111,26 +1111,26 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn put_constant_instr(&mut self, cell: HeapCellValue, r: RegType) {
         self[r] = cell;
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn put_list_instr(&mut self, r: RegType) {
         self[r] = list_loc_as_cell!(self.heap.cell_len());
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn put_partial_string_instr(&mut self, string: &str, r: RegType) {
         self[r] =
             backtrack_on_resource_error!(self, self.heap.allocate_pstr(string.as_bytes()), return);
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn put_structure_instr(&mut self, name: Atom, arity: usize, r: RegType) {
         let h = self.heap.cell_len();
 
@@ -1140,7 +1140,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn put_unsafe_value_instr(&mut self, perm_slot: usize, arg: usize) {
         let s = stack_loc!(AndFrame, self.e, perm_slot);
         let addr = self.store(self.deref(stack_loc_as_cell!(s)));
@@ -1158,13 +1158,13 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn put_value_instr(&mut self, norm: RegType, arg: usize) {
         self.registers[arg] = self[norm];
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn put_variable_instr(&mut self, norm: RegType, arg: usize) {
         match norm {
             RegType::Perm(n) => {
@@ -1183,13 +1183,13 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn set_constant_instr(&mut self, c: HeapCellValue) {
         push_cell!(self, c, return);
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn set_local_value_instr(&mut self, r: RegType) {
         let addr = self.deref(self[r]);
         let stored_v = self.store(addr);
@@ -1205,7 +1205,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn set_variable_instr(&mut self, r: RegType) {
         let h = self.heap.cell_len();
 
@@ -1215,14 +1215,14 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn set_value_instr(&mut self, r: RegType) {
         let heap_val = self.store(self[r]);
         push_cell!(self, heap_val, return);
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn set_void_instr(&mut self, n: usize) {
         let h = self.heap.cell_len();
 
@@ -3479,7 +3479,7 @@ impl Machine {
                             if let Some(view) = IndexedClauseView::try_from_code(
                                 &mut self.code[self.machine_st.p..],
                             ) {
-                                #[inline(always)]
+                                #[inline]
                                 fn dynamic_external_of_clause_is_valid(
                                     machine: &mut Machine,
                                     p: usize,

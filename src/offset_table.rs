@@ -56,7 +56,7 @@ impl<T: RawBlockTraits> From<Arc<ConcurrentOffsetTable<T>>> for OffsetTableImpl<
 }
 
 impl<T: fmt::Debug + RawBlockTraits> OffsetTableImpl<T> {
-    #[inline(always)]
+    #[inline]
     pub fn new() -> Result<Self, AllocError> {
         Ok(Self(
             InnerOffsetTableImpl::Serial(SerialOffsetTable::new()?),
@@ -145,7 +145,7 @@ enum InnerOffsetTableImpl<T: RawBlockTraits> {
 }
 
 impl<T: RawBlockTraits> InnerOffsetTableImpl<T> {
-    #[inline(always)]
+    #[inline]
     fn build_with(&mut self, value: T) -> usize {
         match self {
             Self::Concurrent(concurrent_tbl) => concurrent_tbl.build_with(value),
@@ -153,7 +153,7 @@ impl<T: RawBlockTraits> InnerOffsetTableImpl<T> {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     fn with_entry<R, F: FnOnce(&T) -> R>(&self, offset: usize, f: F) -> R {
         match self {
             Self::Concurrent(concurrent_tbl) => concurrent_tbl.with_entry(offset, f),
@@ -161,7 +161,7 @@ impl<T: RawBlockTraits> InnerOffsetTableImpl<T> {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     fn with_entry_mut<R, F: FnOnce(&mut T) -> R>(&mut self, offset: usize, f: F) -> R {
         match self {
             Self::Concurrent(concurrent_tbl) => concurrent_tbl.with_entry_mut(offset, f),
@@ -386,7 +386,7 @@ pub type F64Table = OffsetTableImpl<OrderedFloat<f64>>;
 pub struct F64Offset(usize);
 
 impl From<usize> for F64Offset {
-    #[inline(always)]
+    #[inline]
     fn from(offset: usize) -> Self {
         Self(offset)
     }
@@ -402,21 +402,21 @@ impl From<F64Offset> for usize {
 pub struct CodeIndexOffset(usize);
 
 impl From<usize> for CodeIndexOffset {
-    #[inline(always)]
+    #[inline]
     fn from(offset: usize) -> Self {
         Self(offset)
     }
 }
 
 impl From<CodeIndexOffset> for usize {
-    #[inline(always)]
+    #[inline]
     fn from(val: CodeIndexOffset) -> Self {
         val.0
     }
 }
 
 impl CodeIndexOffset {
-    #[inline(always)]
+    #[inline]
     pub fn to_u64(self) -> u64 {
         self.0 as u64
     }
@@ -429,7 +429,7 @@ impl fmt::Display for CodeIndexOffset {
 }
 
 impl F64Offset {
-    #[inline(always)]
+    #[inline]
     pub fn to_u64(self) -> u64 {
         self.0 as u64
     }

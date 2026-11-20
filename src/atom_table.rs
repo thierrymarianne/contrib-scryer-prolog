@@ -197,13 +197,13 @@ impl Hash for AtomHashByStr {
 const ATOM_TABLE_INIT_SIZE: usize = 1 << 16;
 const ATOM_TABLE_ALIGN: usize = 8;
 
-#[inline(always)]
+#[inline]
 fn global_atom_table() -> &'static RwLock<Weak<AtomTable>> {
     static GLOBAL_ATOM_TABLE: RwLock<Weak<AtomTable>> = RwLock::new(Weak::new());
     &GLOBAL_ATOM_TABLE
 }
 
-#[inline(always)]
+#[inline]
 fn arc_atom_table() -> Option<Arc<AtomTable>> {
     global_atom_table().read().unwrap().upgrade()
 }
@@ -248,7 +248,7 @@ pub enum AtomString<'a> {
     Dynamic(AtomTableRef<str>),
 }
 
-#[inline(always)]
+#[inline]
 fn inlined_to_str(bytes: &[u8; 8]) -> &str {
     let slice_len = bytes
         .iter()
@@ -293,7 +293,7 @@ impl rustyline::completion::Candidate for AtomString<'_> {
 }
 
 impl Atom {
-    #[inline(always)]
+    #[inline]
     fn is_static(self) -> bool {
         if self.is_inlined() {
             true
@@ -307,12 +307,12 @@ impl Atom {
         self.index >> 1
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn is_inlined(self) -> bool {
         self.index & 1 == 1
     }
 
-    #[inline(always)]
+    #[inline]
     fn as_ptr(self) -> Option<AtomTableRef<AtomData>> {
         if self.is_static() {
             None
@@ -332,12 +332,12 @@ impl Atom {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn from(index: u64) -> Self {
         Self { index }
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn len(self) -> usize {
         if let Some(s) = self.inlined_str() {
             s.len()
@@ -448,7 +448,7 @@ pub struct AtomTable {
 pub type AtomTableRef<M> = arcu::rcu_ref::RcuRef<InnerAtomTable, M>;
 
 impl InnerAtomTable {
-    #[inline(always)]
+    #[inline]
     fn lookup_str(self: &InnerAtomTable, string: &str) -> Option<Atom> {
         STATIC_ATOMS_MAP
             .get(string)

@@ -31,7 +31,7 @@ pub(crate) trait UnmarkPolicy {
     {
         iter.heap[iter.next as usize].get_mark_bit() == iter.iter_state.mark_phase()
     }
-    #[inline(always)]
+    #[inline]
     fn record_focus(_iter: &mut StacklessPreOrderHeapIter<Self>)
     where
         Self: Sized,
@@ -60,7 +60,7 @@ fn invert_marker<UMP: UnmarkPolicy>(iter: &mut StacklessPreOrderHeapIter<UMP>) {
 
 #[cfg(test)]
 impl UnmarkPolicy for IteratorUMP {
-    #[inline(always)]
+    #[inline]
     fn forward_attr_var(iter: &mut StacklessPreOrderHeapIter<Self>) -> Option<HeapCellValue> {
         iter.forward_var()
     }
@@ -82,7 +82,7 @@ struct MarkerUMP {}
 
 #[cfg(test)]
 impl UnmarkPolicy for MarkerUMP {
-    #[inline(always)]
+    #[inline]
     fn forward_attr_var(iter: &mut StacklessPreOrderHeapIter<Self>) -> Option<HeapCellValue> {
         if iter.heap[iter.current + 1].get_forwarding_bit() {
             return iter.forward_var();
@@ -102,7 +102,7 @@ impl UnmarkPolicy for MarkerUMP {
 
     fn invert_marker(_iter: &mut StacklessPreOrderHeapIter<Self>) {}
 
-    #[inline(always)]
+    #[inline]
     fn mark_phase(&self) -> bool {
         true
     }

@@ -64,7 +64,7 @@ impl Error for StreamError {}
 pub struct ByteStream(pub(in crate::arena) Cursor<Vec<u8>>);
 
 impl ByteStream {
-    #[inline(always)]
+    #[inline]
     pub fn from_string(string: String) -> Self {
         ByteStream(Cursor::new(string.into()))
     }
@@ -116,7 +116,7 @@ impl Write for ByteStream {
 pub struct BorrowedByteStream<'a>(pub(in crate::arena) Cursor<&'a [u8]>);
 
 impl<'a> BorrowedByteStream<'a> {
-    #[inline(always)]
+    #[inline]
     pub fn from_str(string: &'a str) -> Self {
         BorrowedByteStream(Cursor::new(string.as_bytes()))
     }

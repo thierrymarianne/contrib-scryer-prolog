@@ -456,7 +456,7 @@ pub(crate) struct DefaultUnifier<'a> {
 }
 
 impl<'a> From<&'a mut MachineState> for DefaultUnifier<'a> {
-    #[inline(always)]
+    #[inline]
     fn from(machine_st: &'a mut MachineState) -> Self {
         Self { machine_st }
     }
@@ -475,21 +475,21 @@ pub(crate) struct CompositeUnifierForOccursCheck<U> {
 impl<U: Unifier> Deref for CompositeUnifierForOccursCheck<U> {
     type Target = MachineState;
 
-    #[inline(always)]
+    #[inline]
     fn deref(&self) -> &Self::Target {
         self.unifier.deref()
     }
 }
 
 impl<U: Unifier> DerefMut for CompositeUnifierForOccursCheck<U> {
-    #[inline(always)]
+    #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.unifier.deref_mut()
     }
 }
 
 impl<U: Unifier> From<U> for CompositeUnifierForOccursCheck<U> {
-    #[inline(always)]
+    #[inline]
     fn from(unifier: U) -> Self {
         Self { unifier }
     }
@@ -508,21 +508,21 @@ pub(crate) struct CompositeUnifierForOccursCheckWithError<U: Unifier> {
 impl<U: Unifier> Deref for CompositeUnifierForOccursCheckWithError<U> {
     type Target = MachineState;
 
-    #[inline(always)]
+    #[inline]
     fn deref(&self) -> &Self::Target {
         self.unifier.deref()
     }
 }
 
 impl<U: Unifier> DerefMut for CompositeUnifierForOccursCheckWithError<U> {
-    #[inline(always)]
+    #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.unifier.deref_mut()
     }
 }
 
 impl<U: Unifier> From<U> for CompositeUnifierForOccursCheckWithError<U> {
-    #[inline(always)]
+    #[inline]
     fn from(unifier: U) -> Self {
         Self { unifier }
     }

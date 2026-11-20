@@ -23,7 +23,7 @@ impl RawBlockTraits for Stack {
     }
 }
 
-#[inline(always)]
+#[inline]
 pub const fn prelude_size<Prelude>() -> usize {
     mem::size_of::<Prelude>()
 }
@@ -174,7 +174,7 @@ impl Stack {
         })
     }
 
-    #[inline(always)]
+    #[inline]
     unsafe fn alloc(&mut self, frame_size: usize) -> Result<NonNull<u8>, AllocError> {
         loop {
             unsafe {
@@ -254,35 +254,35 @@ impl Stack {
         unsafe { self.buf.get_unchecked(index) }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn index_and_frame(&self, e: usize) -> &AndFrame {
         let ptr = self.get_raw(e);
 
         unsafe { &*ptr.cast::<AndFrame>() }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn index_and_frame_mut(&mut self, e: usize) -> &mut AndFrame {
         let ptr = self.get_raw(e);
 
         unsafe { &mut *ptr.cast_mut().cast::<AndFrame>() }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn index_or_frame(&self, b: usize) -> &OrFrame {
         let ptr = self.get_raw(b);
 
         unsafe { &*ptr.cast::<OrFrame>() }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn index_or_frame_mut(&mut self, b: usize) -> &mut OrFrame {
         let ptr = self.get_raw(b);
 
         unsafe { &mut *ptr.cast_mut().cast::<OrFrame>() }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn truncate(&mut self, b: usize) {
         self.buf.shift_back(b);
     }

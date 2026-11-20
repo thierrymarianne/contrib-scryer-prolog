@@ -506,7 +506,7 @@ impl Machine {
             .set_stream(atom!("user_error"), self.user_error);
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn run_verify_attr_interrupt(&mut self, arity: usize) {
         let p = self.machine_st.attr_var_init.verify_attrs_loc;
         step_or_resource_error!(
@@ -727,7 +727,7 @@ impl Machine {
         None
     }
 
-    #[inline(always)]
+    #[inline]
     pub(super) fn try_me_else(&mut self, offset: usize) -> Result<(), AllocError> {
         if let Some(offset) = self.next_applicable_clause(offset) {
             let n = self.machine_st.num_of_args;
@@ -761,7 +761,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(super) fn indexed_try(&mut self, offset: usize) -> Result<(), AllocError> {
         if let Some(iip_offset) = self.next_inner_applicable_clause() {
             let n = self.machine_st.num_of_args;
@@ -797,7 +797,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     fn retry_me_else(&mut self, offset: usize) {
         let b = self.machine_st.b;
         let or_frame = self.machine_st.stack.index_or_frame_mut(b);
@@ -834,7 +834,7 @@ impl Machine {
         self.machine_st.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn retry(&mut self, offset: usize) {
         let b = self.machine_st.b;
         let or_frame = self.machine_st.stack.index_or_frame_mut(b);
@@ -871,7 +871,7 @@ impl Machine {
         self.machine_st.heap.truncate(target_h);
     }
 
-    #[inline(always)]
+    #[inline]
     fn trust(&mut self, offset: usize) {
         let b = self.machine_st.b;
         let or_frame = self.machine_st.stack.index_or_frame(b);
@@ -912,7 +912,7 @@ impl Machine {
         self.machine_st.iip = 0;
     }
 
-    #[inline(always)]
+    #[inline]
     fn trust_me(&mut self) {
         let b = self.machine_st.b;
         let or_frame = self.machine_st.stack.index_or_frame(b);
@@ -945,7 +945,7 @@ impl Machine {
         self.machine_st.heap.truncate(target_h);
     }
 
-    #[inline(always)]
+    #[inline]
     fn undefined_procedure(&mut self, name: Atom, arity: usize) -> CallResult {
         match self.machine_st.flags.unknown {
             Unknown::Error => Err(self.machine_st.throw_undefined_error(name, arity)),
@@ -965,7 +965,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     fn try_call(&mut self, name: Atom, arity: usize, idx: IndexPtr) -> CallResult {
         let compiled_tl_index = idx.p() as usize;
 
@@ -988,7 +988,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     fn try_execute(&mut self, name: Atom, arity: usize, idx: IndexPtr) -> CallResult {
         let compiled_tl_index = idx.p() as usize;
 
@@ -1009,7 +1009,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     fn call_clause(&mut self, module_name: Atom, key: PredicateKey) -> CallResult {
         let (name, arity) = key;
 
@@ -1041,7 +1041,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     fn execute_clause(&mut self, module_name: Atom, key: PredicateKey) -> CallResult {
         let (name, arity) = key;
 
@@ -1081,19 +1081,19 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     fn call_n(&mut self, module_name: Atom, arity: usize) -> CallResult {
         let key = self.machine_st.setup_call_n(arity)?;
         self.call_clause(module_name, key)
     }
 
-    #[inline(always)]
+    #[inline]
     fn execute_n(&mut self, module_name: Atom, arity: usize) -> CallResult {
         let key = self.machine_st.setup_call_n(arity)?;
         self.execute_clause(module_name, key)
     }
 
-    #[inline(always)]
+    #[inline]
     fn run_cleaners(&mut self) -> bool {
         static CLEANER_INIT: OnceLock<(usize, usize)> = OnceLock::new();
 

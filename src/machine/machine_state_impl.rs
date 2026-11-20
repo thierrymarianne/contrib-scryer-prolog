@@ -312,7 +312,7 @@ impl MachineState {
         unifier.unify_internal();
     }
 
-    #[inline(always)]
+    #[inline]
     pub(super) fn effective_block(&self) -> usize {
         std::cmp::max(self.block, self.scc_block)
     }
@@ -338,7 +338,7 @@ impl MachineState {
         );
     }
 
-    #[inline(always)]
+    #[inline]
     pub(super) fn unwind_stack(&mut self) {
         self.b = self.effective_block();
         self.fail = true;
@@ -577,7 +577,7 @@ impl MachineState {
         Some(Ordering::Equal)
     }
 
-    #[inline(always)]
+    #[inline]
     fn try_functor_compound_case(&mut self, name: Atom, arity: usize) {
         self.try_functor_unify_components(atom_as_cell!(name), arity);
     }

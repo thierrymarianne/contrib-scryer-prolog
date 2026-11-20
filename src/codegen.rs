@@ -315,10 +315,10 @@ impl AddToFreeList<'_, FactInstruction> for CodeGenerator<'_> {
 }
 
 impl AddToFreeList<'_, QueryInstruction> for CodeGenerator<'_> {
-    #[inline(always)]
+    #[inline]
     fn add_term_to_free_list(&mut self, _r: RegType) {}
 
-    #[inline(always)]
+    #[inline]
     fn add_subterm_to_free_list(&mut self, term: &Term) {
         if let Some(cell) = structure_cell(term) {
             self.marker.add_reg_to_free_list(cell.get());

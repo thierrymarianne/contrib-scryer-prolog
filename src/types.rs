@@ -74,12 +74,12 @@ impl ConsPtr {
         0
     };
 
-    #[inline(always)]
+    #[inline]
     pub fn from_ptr(ptr: *const ArenaHeader) -> Self {
         Self::build_with(ptr, ConsPtrMaskTag::Cons)
     }
 
-    #[inline(always)]
+    #[inline]
     fn build_with(ptr: *const ArenaHeader, tag: ConsPtrMaskTag) -> Self {
         let mut addr = u64::try_from(ptr.expose_provenance())
             .expect("pointer address {ptr:p} should fit into u64");
@@ -95,7 +95,7 @@ impl ConsPtr {
             .with_tag(tag)
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn as_ptr(self) -> *const ArenaHeader {
         let mut addr: u64 = self.ptr();
 
@@ -104,7 +104,7 @@ impl ConsPtr {
         std::ptr::with_exposed_provenance(addr as usize)
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn get_tag(self) -> ConsPtrMaskTag {
         self.tag()
     }
@@ -152,37 +152,37 @@ impl PartialOrd for Ref {
 }
 
 impl Ref {
-    #[inline(always)]
+    #[inline]
     pub(crate) fn build_with(tag: RefTag, value: u64) -> Self {
         Ref::new().with_tag(tag).with_val(value)
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn get_tag(self) -> RefTag {
         self.tag()
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn get_value(self) -> u64 {
         self.val()
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn as_heap_cell_value(self) -> HeapCellValue {
         HeapCellValue::from_bytes(self.into_bytes())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn heap_cell(h: usize) -> Self {
         Ref::build_with(RefTag::HeapCell, h as u64)
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn stack_cell(h: usize) -> Self {
         Ref::build_with(RefTag::StackCell, h as u64)
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn attr_var(h: usize) -> Self {
         Ref::build_with(RefTag::AttrVar, h as u64)
     }
@@ -223,7 +223,7 @@ pub(crate) struct TrailEntry {
 }
 
 impl TrailEntry {
-    #[inline(always)]
+    #[inline]
     pub(crate) fn build_with(tag: TrailEntryTag, value: u64) -> Self {
         TrailEntry::new()
             .with_tag(tag)
@@ -232,7 +232,7 @@ impl TrailEntry {
             .with_val(value)
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn get_tag(self) -> TrailEntryTag {
         match self.tag_or_err() {
             Ok(tag) => tag,
@@ -384,7 +384,7 @@ impl From<CodeIndexOffset> for HeapCellValue {
 }
 
 impl From<(Number, &mut Arena)> for HeapCellValue {
-    #[inline(always)]
+    #[inline]
     fn from((n, arena): (Number, &mut Arena)) -> HeapCellValue {
         use ordered_float::OrderedFloat;
 
@@ -398,7 +398,7 @@ impl From<(Number, &mut Arena)> for HeapCellValue {
 }
 
 impl HeapCellValue {
-    #[inline(always)]
+    #[inline]
     pub fn build_with(tag: HeapCellValueTag, value: u64) -> Self {
         HeapCellValue::new()
             .with_tag(tag)
@@ -461,7 +461,7 @@ impl HeapCellValue {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn is_stack_var(self) -> bool {
         self.get_tag() == HeapCellValueTag::StackVar
     }
@@ -602,7 +602,7 @@ impl HeapCellValue {
         self.to_untyped_arena_ptr()?.to_typed_ptr::<T>()
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn get_forwarding_bit(self) -> bool {
         match self.get_tag() {
             HeapCellValueTag::Cons => ConsPtr::from_bytes(self.into_bytes()).f(),
@@ -610,7 +610,7 @@ impl HeapCellValue {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn set_forwarding_bit(&mut self, f: bool) {
         match self.get_tag() {
             HeapCellValueTag::Cons => {
@@ -621,7 +621,7 @@ impl HeapCellValue {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn get_mark_bit(self) -> bool {
         match self.get_tag() {
             HeapCellValueTag::Cons => ConsPtr::from_bytes(self.into_bytes()).m(),
@@ -629,7 +629,7 @@ impl HeapCellValue {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn set_mark_bit(&mut self, m: bool) {
         match self.get_tag() {
             HeapCellValueTag::Cons => {
@@ -684,7 +684,7 @@ impl HeapCellValue {
         )
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn is_protected(self, e: usize) -> bool {
         read_heap_cell!(self,
             (HeapCellValueTag::StackVar, s) => {
@@ -711,7 +711,7 @@ pub struct UntypedArenaPtr {
 }
 
 impl UntypedArenaPtr {
-    #[inline(always)]
+    #[inline]
     pub fn build_with(ptr: usize) -> Self {
         debug_assert!(ptr != 0);
         UntypedArenaPtr::new().with_ptr(ptr as u64)
@@ -826,7 +826,7 @@ impl Sub<usize> for HeapCellValue {
 }
 
 impl SubAssign<usize> for HeapCellValue {
-    #[inline(always)]
+    #[inline]
     fn sub_assign(&mut self, rhs: usize) {
         *self = *self - rhs;
     }

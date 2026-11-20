@@ -1084,7 +1084,7 @@ impl<S: ?Sized + PrologStream> StreamLayout<S> {
 }
 
 impl From<Stream> for HeapCellValue {
-    #[inline(always)]
+    #[inline]
     fn from(stream: Stream) -> Self {
         let header_loc = stream.header_ptr();
         debug_assert!(!header_loc.is_null());

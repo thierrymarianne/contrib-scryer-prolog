@@ -56,14 +56,14 @@ pub struct BranchMap(BranchMapInt);
 impl Deref for BranchMap {
     type Target = BranchMapInt;
 
-    #[inline(always)]
+    #[inline]
     fn deref(&self) -> &BranchMapInt {
         &self.0
     }
 }
 
 impl DerefMut for BranchMap {
-    #[inline(always)]
+    #[inline]
     fn deref_mut(&mut self) -> &mut BranchMapInt {
         &mut self.0
     }

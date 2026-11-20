@@ -138,7 +138,7 @@ impl<T: ?Sized + ArenaAllocated> Hash for TypedArenaPtr<T>
 where
     T::Payload: Hash,
 {
-    #[inline(always)]
+    #[inline]
     fn hash<H: Hasher>(&self, hasher: &mut H) {
         (self as &T::Payload).hash(hasher)
     }
@@ -277,7 +277,7 @@ impl<T: ?Sized> Hash for DynamicArenaPtr<T>
 where
     T: Hash,
 {
-    #[inline(always)]
+    #[inline]
     fn hash<H: Hasher>(&self, hasher: &mut H) {
         (self as &T).hash(hasher)
     }

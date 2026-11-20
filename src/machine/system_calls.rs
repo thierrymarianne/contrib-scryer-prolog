@@ -238,7 +238,7 @@ impl BrentAlgState {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn teleport_tortoise(&mut self) {
         if self.lam == self.power {
             self.tortoise = self.hare;
@@ -247,7 +247,7 @@ impl BrentAlgState {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn step(&mut self, hare: usize) -> Option<CycleSearchResult> {
         self.hare = hare;
         self.lam += 1;
@@ -261,12 +261,12 @@ impl BrentAlgState {
         None
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn num_steps(&self) -> usize {
         self.lam + self.pstr_chars + self.power - 1
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn exhausted_max_steps(&self) -> bool {
         self.max_steps > -1 && self.num_steps() as i64 >= self.max_steps
     }
@@ -362,7 +362,7 @@ impl BrentAlgState {
         self.step(next_cell_loc)
     }
 
-    #[inline(always)]
+    #[inline]
     fn cycle_step(&mut self, heap: &Heap) -> Option<CycleSearchResult> {
         loop {
             let value = heap[self.hare];
@@ -605,7 +605,7 @@ impl MachineState {
         });
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn unattributed_var(&mut self) {
         let attr_var = self.store(self.deref(self.registers[1]));
 
@@ -877,7 +877,7 @@ impl MachineState {
         unify_fn!(*self, list_of_vars, outcome);
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn install_new_block(&mut self, value: HeapCellValue) -> usize {
         let value = self.store(self.deref(value));
 
@@ -924,7 +924,7 @@ impl MachineState {
         })
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn truncate_if_no_lifted_heap_diff(
         &mut self,
         addr_constr: impl Fn(usize) -> HeapCellValue,
@@ -1201,7 +1201,7 @@ impl MachineState {
 }
 
 impl Machine {
-    #[inline(always)]
+    #[inline]
     pub(crate) fn delete_all_attributes_from_var(&mut self) {
         let attr_var = self.deref_register(1);
 
@@ -1213,7 +1213,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn deref_register(&self, i: usize) -> HeapCellValue {
         self.machine_st
             .store(self.machine_st.deref(self.machine_st.registers[i]))
@@ -1247,7 +1247,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn fast_call(
         &mut self,
         arity: usize,
@@ -1363,7 +1363,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn compile_inline_or_expanded_goal(&mut self) -> CallResult {
         let goal = self.deref_register(1);
         let module_name = self.deref_register(4);
@@ -1602,7 +1602,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn is_expanded_or_inlined(&self) -> bool {
         let (_quantification, qualified_goal) =
             self.machine_st.strip_module(self.machine_st.registers[1]);
@@ -1625,7 +1625,7 @@ impl Machine {
         false
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn strip_module(&mut self) {
         let (module_quantification, qualified_goal) =
             self.machine_st.strip_module(self.machine_st.registers[1]);
@@ -1644,7 +1644,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn prepare_call_clause(&mut self, arity: usize) -> CallResult {
         let qualified_goal = self.deref_register(2);
 
@@ -1692,7 +1692,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn dynamic_module_resolution(
         &mut self,
         narity: usize,
@@ -1757,7 +1757,7 @@ impl Machine {
         Ok((module_name, key))
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn is_reset_cont_marker(&self, p: usize) -> bool {
         matches!(
             &self.code[p],
@@ -1766,7 +1766,7 @@ impl Machine {
         )
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn bind_from_register(&mut self) {
         let reg = self.deref_register(2);
         let n = match Number::try_from((reg, &self.machine_st.arena.f64_tbl)) {
@@ -1794,7 +1794,7 @@ impl Machine {
     }
 
     #[cfg(all(not(target_arch = "wasm32"), feature = "hostname"))]
-    #[inline(always)]
+    #[inline]
     pub(crate) fn current_hostname(&mut self) {
         if let Ok(host) = hostname::get()
             && let Some(host) = host.to_str()
@@ -1815,7 +1815,7 @@ impl Machine {
         unimplemented!()
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn current_input(&mut self) -> CallResult {
         let addr = self.deref_register(1);
         let stream = self.user_input;
@@ -1842,7 +1842,7 @@ impl Machine {
         Err(self.machine_st.error_form(err, stub))
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn current_output(&mut self) -> CallResult {
         let addr = self.deref_register(1);
         let stream = self.user_output;
@@ -1869,7 +1869,7 @@ impl Machine {
         Err(self.machine_st.error_form(err, stub))
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn directory_files(&mut self) -> CallResult {
         if let Some(dir) = self.machine_st.value_to_str_like(self.deref_register(1)) {
             let str = dir.as_str();
@@ -1919,7 +1919,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn file_size(&mut self) {
         if let Some(file) = self.machine_st.value_to_str_like(self.deref_register(1)) {
             let len = Number::arena_from(
@@ -1941,7 +1941,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn file_exists(&mut self) {
         if let Some(file) = self.machine_st.value_to_str_like(self.deref_register(1)) {
             let file_str = file.as_str();
@@ -1956,7 +1956,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn directory_exists(&mut self) {
         if let Some(dir) = self.machine_st.value_to_str_like(self.deref_register(1)) {
             let dir_str = dir.as_str();
@@ -1971,7 +1971,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn file_time(&mut self) {
         if let Some(file) = self.machine_st.value_to_str_like(self.deref_register(1)) {
             let which = cell_as_atom!(self.deref_register(2));
@@ -2001,7 +2001,7 @@ impl Machine {
         self.machine_st.fail = true;
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn directory_separator(&mut self) {
         self.machine_st.unify_atom(
             AtomCell::from_codepoint(std::path::MAIN_SEPARATOR).get_name(),
@@ -2009,7 +2009,7 @@ impl Machine {
         );
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn make_directory(&mut self) {
         if let Some(dir) = self.machine_st.value_to_str_like(self.deref_register(1)) {
             match fs::create_dir(&*dir.as_str()) {
@@ -2023,7 +2023,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn make_directory_path(&mut self) {
         if let Some(dir) = self.machine_st.value_to_str_like(self.deref_register(1)) {
             match fs::create_dir_all(&*dir.as_str()) {
@@ -2037,7 +2037,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn delete_file(&mut self) {
         if let Some(file) = self.machine_st.value_to_str_like(self.deref_register(1)) {
             match fs::remove_file(&*file.as_str()) {
@@ -2049,7 +2049,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn rename_file(&mut self) {
         if let Some(file) = self.machine_st.value_to_str_like(self.deref_register(1))
             && let Some(renamed) = self.machine_st.value_to_str_like(self.deref_register(2))
@@ -2061,7 +2061,7 @@ impl Machine {
         self.machine_st.fail = true;
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn file_copy(&mut self) {
         if let Some(file) = self.machine_st.value_to_str_like(self.deref_register(1))
             && let Some(copied) = self.machine_st.value_to_str_like(self.deref_register(2))
@@ -2073,7 +2073,7 @@ impl Machine {
         self.machine_st.fail = true;
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn delete_directory(&mut self) {
         if let Some(dir) = self.machine_st.value_to_str_like(self.deref_register(1)) {
             match fs::remove_dir(&*dir.as_str()) {
@@ -2085,7 +2085,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn working_directory(&mut self) -> CallResult {
         if let Ok(dir) = env::current_dir() {
             let current = match dir.to_str() {
@@ -2127,7 +2127,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn path_canonical(&mut self) -> CallResult {
         if let Some(path) = self.machine_st.value_to_str_like(self.deref_register(1))
             && let Ok(canonical) = fs::canonicalize(&*path.as_str())
@@ -2160,7 +2160,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn atom_chars(&mut self) {
         let a1 = self.deref_register(1);
 
@@ -2204,7 +2204,7 @@ impl Machine {
         );
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn atom_codes(&mut self) -> CallResult {
         let a1 = self.deref_register(1);
 
@@ -2285,7 +2285,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn atom_length(&mut self) {
         let a1 = self.deref_register(1);
 
@@ -2326,7 +2326,7 @@ impl Machine {
         );
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn call_continuation(&mut self, last_call: bool) -> CallResult {
         let stub_gen = || functor_stub(atom!("call_continuation"), 1);
         let a1 = self.deref_register(1);
@@ -2358,7 +2358,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn chars_to_number(&mut self) -> CallResult {
         let stub_gen = || functor_stub(atom!("number_chars"), 2);
         let a1 = self.deref_register(1);
@@ -2368,7 +2368,7 @@ impl Machine {
             .parse_number_from_string(&atom_or_string.as_str(), &self.indices, stub_gen)
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn create_partial_string(&mut self) {
         let a1 = self.deref_register(1);
 
@@ -2401,7 +2401,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn is_partial_string(&mut self) {
         let value = self.deref_register(1);
 
@@ -2422,7 +2422,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn partial_string_tail(&mut self) {
         let pstr = self.deref_register(1);
         let a2 = self.deref_register(2);
@@ -2445,7 +2445,7 @@ impl Machine {
         );
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn peek_byte(&mut self) -> CallResult {
         let _guard = read_line::RawReadGuard::new();
         let stub_gen = || functor_stub(atom!("peek_byte"), 2);
@@ -2536,7 +2536,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn peek_char(&mut self) -> CallResult {
         let _guard = read_line::RawReadGuard::new();
         let stub_gen = || functor_stub(atom!("peek_char"), 2);
@@ -2628,7 +2628,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn peek_code(&mut self) -> CallResult {
         let _guard = read_line::RawReadGuard::new();
         let stub_gen = || functor_stub(atom!("peek_code"), 2);
@@ -2733,7 +2733,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn number_to_chars(&mut self) {
         let n = self.deref_register(1);
         let chs = self.deref_register(2);
@@ -2761,7 +2761,7 @@ impl Machine {
         unify!(self.machine_st, cstr_cell, chs);
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn number_to_codes(&mut self) {
         let n = self.deref_register(1);
         let chs = self.machine_st.registers[2];
@@ -2800,7 +2800,7 @@ impl Machine {
         unify!(self.machine_st, list_cell, chs);
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn codes_to_number(&mut self) -> CallResult {
         let stub_gen = || functor_stub(atom!("number_codes"), 2);
 
@@ -2826,7 +2826,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn lifted_heap_length(&mut self) {
         let a1 = self.machine_st.registers[1];
         /* FIXME this is not safe */
@@ -2836,7 +2836,7 @@ impl Machine {
         self.machine_st.unify_fixnum(lh_len, a1);
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn char_code(&mut self) -> CallResult {
         let stub_gen = || functor_stub(atom!("char_code"), 2);
         let a1 = self.deref_register(1);
@@ -2894,7 +2894,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn char_type(&mut self) {
         let a1 = self.deref_register(1);
         let a2 = self.deref_register(2);
@@ -2982,7 +2982,7 @@ impl Machine {
         );
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn check_cut_point(&mut self) {
         let addr = self.deref_register(1);
         let old_b = unsafe { addr.to_fixnum_or_cut_point_unchecked() }.get_num() as usize;
@@ -3000,12 +3000,12 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn copy_term_without_attr_vars(&mut self) {
         self.machine_st.copy_term(AttrVarPolicy::StripAttributes);
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn fetch_global_var(&mut self) {
         let key = cell_as_atom!(self.deref_register(1));
         let addr = self.machine_st.registers[2];
@@ -3034,7 +3034,7 @@ impl Machine {
         };
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn put_code(&mut self) -> CallResult {
         let mut stream = self.machine_st.get_stream_or_alias(
             self.machine_st.registers[1],
@@ -3086,7 +3086,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn put_char(&mut self) -> CallResult {
         let mut stream = self.machine_st.get_stream_or_alias(
             self.machine_st.registers[1],
@@ -3132,7 +3132,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn put_chars(&mut self) -> CallResult {
         let mut stream = self.machine_st.get_stream_or_alias(
             self.machine_st.registers[1],
@@ -3165,7 +3165,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn put_byte(&mut self) -> CallResult {
         let mut stream = self.machine_st.get_stream_or_alias(
             self.machine_st.registers[1],
@@ -3232,7 +3232,7 @@ impl Machine {
         Err(self.machine_st.error_form(err, stub_gen()))
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn get_byte(&mut self) -> CallResult {
         let _guard = read_line::RawReadGuard::new();
         let mut stream = self.machine_st.get_stream_or_alias(
@@ -3317,7 +3317,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn get_char(&mut self) -> CallResult {
         let _guard = read_line::RawReadGuard::new();
         let mut stream = self.machine_st.get_stream_or_alias(
@@ -3414,7 +3414,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn get_n_chars(&mut self) -> CallResult {
         let _guard = read_line::RawReadGuard::new();
         let stream = self.machine_st.get_stream_or_alias(
@@ -3487,7 +3487,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn get_code(&mut self) -> CallResult {
         let _guard = read_line::RawReadGuard::new();
         let mut stream = self.machine_st.get_stream_or_alias(
@@ -3597,7 +3597,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn first_stream(&mut self) {
         let first_stream = self.indices.iter_streams(..).next();
 
@@ -3610,7 +3610,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn next_stream(&mut self) {
         let prev_stream_opt = cell_as_stream!(self.deref_register(1));
 
@@ -3625,7 +3625,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn flush_output(&mut self) -> CallResult {
         let mut stream = self.machine_st.get_stream_or_alias(
             self.machine_st.registers[1],
@@ -3650,7 +3650,7 @@ impl Machine {
     }
 
     #[cfg(feature = "repl")]
-    #[inline(always)]
+    #[inline]
     pub(crate) fn get_single_char(&mut self) -> CallResult {
         let key = get_key();
 
@@ -3676,7 +3676,7 @@ impl Machine {
     }
 
     #[cfg(not(feature = "repl"))]
-    #[inline(always)]
+    #[inline]
     pub(crate) fn get_single_char(&mut self) -> CallResult {
         let mut buffer = [0; 1];
         // is there a better way?
@@ -3695,7 +3695,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn head_is_dynamic(&mut self) {
         let module_name = cell_as_atom!(self.deref_register(1));
 
@@ -3714,7 +3714,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn close(&mut self) -> CallResult {
         let mut stream = self.machine_st.get_stream_or_alias(
             self.machine_st.registers[1],
@@ -3745,7 +3745,7 @@ impl Machine {
         })
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn copy_to_lifted_heap(&mut self) {
         let lh_offset =
             unsafe { self.deref_register(1).to_fixnum_or_cut_point_unchecked() }.get_num() as usize;
@@ -3824,7 +3824,7 @@ impl Machine {
         false
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn lookup_db_ref(&mut self) {
         let module_name = Self::parse_module_name(self.deref_register(1));
         let name = cell_as_atom!(self.deref_register(2));
@@ -3834,7 +3834,7 @@ impl Machine {
         self.machine_st.fail = !self.user_predicate_exists(name, arity, module_name);
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn get_db_refs(&mut self) {
         let name_match: fn(Atom, Atom) -> bool;
         let arity_match: fn(usize, usize) -> bool;
@@ -3928,7 +3928,7 @@ impl Machine {
         );
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn get_next_op_db_ref(&mut self) {
         let prec = self.deref_register(1);
         let h = self.machine_st.heap.cell_len();
@@ -4112,7 +4112,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn random_integer(&mut self) {
         let a1 = self.deref_register(1);
         let a2 = self.deref_register(2);
@@ -4177,13 +4177,13 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn maybe(&mut self) {
         self.machine_st.fail = self.rng.random();
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    #[inline(always)]
+    #[inline]
     pub(crate) fn cpu_now(&mut self) {
         let secs = ProcessTime::now().as_duration().as_secs_f64();
         let secs = float_alloc!(secs, self.machine_st.arena);
@@ -4193,7 +4193,7 @@ impl Machine {
     }
 
     #[cfg(target_arch = "wasm32")]
-    #[inline(always)]
+    #[inline]
     pub(crate) fn cpu_now(&mut self) {
         let millisecs = web_sys::window()
             .expect("window global object should be available")
@@ -4205,7 +4205,7 @@ impl Machine {
         self.machine_st.unify_f64(secs, self.deref_register(1));
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn det_length_rundown(&mut self) -> CallResult {
         let len = self.deref_register(2);
 
@@ -4239,7 +4239,7 @@ impl Machine {
     }
 
     #[cfg(feature = "http")]
-    #[inline(always)]
+    #[inline]
     pub(crate) fn http_open(&mut self) -> CallResult {
         use tokio::task;
 
@@ -4391,7 +4391,7 @@ impl Machine {
     }
 
     #[cfg(feature = "http")]
-    #[inline(always)]
+    #[inline]
     pub(crate) fn http_listen(&mut self) -> CallResult {
         let address_sink = self.deref_register(1);
         let tls_key = self.deref_register(3);
@@ -4555,7 +4555,7 @@ impl Machine {
     }
 
     #[cfg(feature = "http")]
-    #[inline(always)]
+    #[inline]
     pub(crate) fn http_listen_stop(&mut self) -> CallResult {
         let culprit = self.deref_register(1);
 
@@ -4567,7 +4567,7 @@ impl Machine {
     }
 
     #[cfg(feature = "http")]
-    #[inline(always)]
+    #[inline]
     pub(crate) fn http_accept(&mut self) -> CallResult {
         let culprit = self.deref_register(1);
         let method = self.deref_register(2);
@@ -4700,7 +4700,7 @@ impl Machine {
     }
 
     #[cfg(feature = "http")]
-    #[inline(always)]
+    #[inline]
     pub(crate) fn http_answer(&mut self) -> CallResult {
         let culprit = self.deref_register(1);
         let status_code = self.deref_register(2);
@@ -4762,7 +4762,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn load_foreign_lib(&mut self) -> CallResult {
         fn stub_gen() -> MachineStub {
             functor_stub(atom!("$load_foreign_lib"), 2)
@@ -4894,7 +4894,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn foreign_call(&mut self) -> CallResult {
         fn stub_gen() -> Vec<FunctorElement> {
             functor_stub(atom!("$foreign_call"), 3)
@@ -5025,7 +5025,7 @@ impl Machine {
         sized_iter_to_heap_list(&mut self.machine_st.heap, cells.len(), cells.into_iter())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn define_foreign_struct(&mut self) -> CallResult {
         fn stub_gen() -> MachineStub {
             functor_stub(atom!("$define_foreign_struct"), 2)
@@ -5194,13 +5194,13 @@ impl Machine {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    #[inline(always)]
+    #[inline]
     pub(crate) fn js_eval(&mut self) -> CallResult {
         unimplemented!()
     }
 
     #[cfg(target_arch = "wasm32")]
-    #[inline(always)]
+    #[inline]
     pub(crate) fn js_eval(&mut self) -> CallResult {
         let code = self.deref_register(1);
         let result_reg = self.deref_register(2);
@@ -5266,7 +5266,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn argv(&mut self) -> CallResult {
         let args = self.deref_register(1);
         let mut args_pstrs = vec![];
@@ -5293,7 +5293,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn current_time(&mut self) {
         let timestamp = self.systemtime_to_timestamp(SystemTime::now());
         let cstr_cell = step_or_resource_error!(
@@ -5304,7 +5304,7 @@ impl Machine {
         unify!(self.machine_st, cstr_cell, self.machine_st.registers[1]);
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn open(&mut self) -> CallResult {
         let alias = self.machine_st.registers[4];
         let eof_action = self.machine_st.registers[5];
@@ -5344,7 +5344,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn op_declaration(&mut self) -> CallResult {
         let priority = self.deref_register(1);
         let specifier = cell_as_atom_cell!(self.deref_register(2)).get_name();
@@ -5406,7 +5406,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn set_stream_options(&mut self) -> CallResult {
         let stream = self.machine_st.get_stream_or_alias(
             self.machine_st.registers[1],
@@ -5430,19 +5430,19 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn truncate_if_no_lifted_heap_growth_diff(&mut self) {
         self.machine_st
             .truncate_if_no_lifted_heap_diff(|h| heap_loc_as_cell!(h))
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn truncate_if_no_lifted_heap_growth(&mut self) {
         self.machine_st
             .truncate_if_no_lifted_heap_diff(|_| empty_list_as_cell!())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn get_attributed_variable_list(&mut self) {
         let attr_var = self.deref_register(1);
         let attr_var_list = read_heap_cell!(attr_var,
@@ -5463,7 +5463,7 @@ impl Machine {
             .bind(Ref::heap_cell(attr_var_list), list_addr);
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn get_from_attributed_variable_list(&mut self) {
         let attr_var = self.deref_register(1);
         let attr = self.deref_register(3);
@@ -5501,7 +5501,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn get_attr_var_queue_delimiter(&mut self) {
         let addr = self.deref_register(1);
 
@@ -5513,7 +5513,7 @@ impl Machine {
         self.machine_st.unify_fixnum(value, addr);
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn get_attr_var_queue_beyond(&mut self) {
         let addr = self.deref_register(1);
 
@@ -5546,7 +5546,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn delete_from_attributed_variable_list(&mut self) {
         let attr_var = self.deref_register(1);
         let attr = self.deref_register(3);
@@ -5593,7 +5593,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn put_to_attributed_variable_list(&mut self) {
         let attr_var = self.deref_register(1);
         let attr = self.deref_register(3);
@@ -5774,7 +5774,7 @@ impl Machine {
         None
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn get_continuation_chunk(&mut self) {
         let e = self.deref_register(1);
         let e = unsafe { e.to_fixnum_or_cut_point_unchecked() }.get_num() as usize;
@@ -5828,7 +5828,7 @@ impl Machine {
         unify!(self.machine_st, self.machine_st.registers[3], chunk);
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn get_lifted_heap_from_offset_diff(&mut self) {
         let lh_offset = self.machine_st.registers[1];
         let lh_offset = unsafe {
@@ -5861,7 +5861,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn get_lifted_heap_from_offset(&mut self) {
         let lh_offset = self.machine_st.registers[1];
         let lh_offset = unsafe {
@@ -5885,7 +5885,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn get_double_quotes(&mut self) {
         let a1 = self.deref_register(1);
 
@@ -5899,7 +5899,7 @@ impl Machine {
         );
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn get_unknown(&mut self) {
         let a1 = self.deref_register(1);
 
@@ -5913,7 +5913,7 @@ impl Machine {
         );
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn get_scc_cleaner(&mut self) {
         let dest = self.machine_st.registers[1];
 
@@ -5940,7 +5940,7 @@ impl Machine {
         self.machine_st.fail = true;
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn halt(&mut self) -> std::process::ExitCode {
         let code = self.deref_register(1);
 
@@ -5964,7 +5964,7 @@ impl Machine {
         std::process::ExitCode::from(code)
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn install_scc_cleaner(&mut self) {
         let addr = self.machine_st.registers[1];
         let b = self.machine_st.b;
@@ -5975,7 +5975,7 @@ impl Machine {
         self.machine_st.cont_pts.push((addr, b, prev_block));
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn install_inference_counter(&mut self) -> CallResult {
         // A1 = B, A2 = L
         let a1 = self.deref_register(1);
@@ -6000,7 +6000,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn inference_count(&mut self, count_var: HeapCellValue, count: u128) {
         if let Some(value) = TryInto::<i64>::try_into(count)
             .ok()
@@ -6013,7 +6013,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn module_exists(&mut self) {
         let module = self.deref_register(1);
         let module_name = cell_as_atom!(module);
@@ -6055,7 +6055,7 @@ impl Machine {
             .unwrap_or(false)
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn no_such_predicate(&mut self) -> CallResult {
         let module_name = cell_as_atom!(self.deref_register(1));
         let head = self.deref_register(2);
@@ -6112,7 +6112,7 @@ impl Machine {
 
         Ok(())
     }
-    #[inline(always)]
+    #[inline]
     pub(crate) fn redo_attr_var_binding(&mut self) {
         // registers[1] MUST NOT be dereferenced here. the original
         // AttrVar binding site must be preserved.
@@ -6124,7 +6124,7 @@ impl Machine {
     }
 
     /*
-    #[inline(always)]
+    #[inline]
     pub(super) fn restore_instr_at_verify_attr_interrupt(&mut self) {
         match &self.code[VERIFY_ATTR_INTERRUPT_LOC] {
             &Instruction::VerifyAttrInterrupt(_) => {}
@@ -6140,13 +6140,13 @@ impl Machine {
     }
     */
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn reset_attr_var_state(&mut self, queue_len: usize) {
         // self.restore_instr_at_verify_attr_interrupt();
         self.machine_st.attr_var_init.reset(queue_len);
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn remove_call_policy_check(&mut self) {
         let bp =
             unsafe { self.deref_register(1).to_fixnum_or_cut_point_unchecked() }.get_num() as usize;
@@ -6156,7 +6156,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn remove_inference_counter(&mut self) {
         let a1 = self.deref_register(1);
         let a2 = self.deref_register(2);
@@ -6171,7 +6171,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn return_from_verify_attr(&mut self) {
         // self.restore_instr_at_verify_attr_interrupt();
 
@@ -6204,14 +6204,14 @@ impl Machine {
         self.machine_st.p = p;
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn restore_cut_policy(&mut self) {
         if self.machine_st.cont_pts.is_empty() {
             self.machine_st.run_cleaners_fn = |_| false;
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn set_cut_point(&mut self, r: RegType) -> bool {
         let cp = self
             .machine_st
@@ -6221,7 +6221,7 @@ impl Machine {
         (self.machine_st.run_cleaners_fn)(self)
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn set_cut_point_by_default(&mut self, r: RegType) {
         let cp = self
             .machine_st
@@ -6229,7 +6229,7 @@ impl Machine {
         self.machine_st.cut_body(cp);
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn set_input(&mut self) -> CallResult {
         let addr = self.deref_register(1);
 
@@ -6255,7 +6255,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn set_output(&mut self) -> CallResult {
         let addr = self.deref_register(1);
         let stream =
@@ -6280,7 +6280,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn set_double_quotes(&mut self) {
         let atom = cell_as_atom!(self.deref_register(1));
 
@@ -6295,7 +6295,7 @@ impl Machine {
         };
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn set_unknown(&mut self) {
         let atom = cell_as_atom!(self.deref_register(1));
 
@@ -6310,7 +6310,7 @@ impl Machine {
         };
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn inference_level(&mut self) {
         let a1 = self.deref_register(1);
         let a2 = self.deref_register(2);
@@ -6330,12 +6330,12 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn inference_limit_exceeded(&mut self) {
         self.machine_st.fail = !self.machine_st.cwil.inference_limit_exceeded;
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn clean_up_block(&mut self) {
         let nb = self.deref_register(1);
         let nb = unsafe { nb.to_fixnum_or_cut_point_unchecked() }.get_num() as usize;
@@ -6347,7 +6347,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn get_ball(&mut self) {
         let addr = self.deref_register(1);
         let h = if !self.machine_st.ball.stub.is_empty() {
@@ -6368,7 +6368,7 @@ impl Machine {
         };
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn push_ball_stack(&mut self) {
         if !self.machine_st.ball.stub.is_empty() {
             self.machine_st
@@ -6379,19 +6379,19 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn pop_ball_stack(&mut self) {
         self.machine_st.ball_stack.pop();
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn pop_from_ball_stack(&mut self) {
         if let Some(ball) = self.machine_st.ball_stack.pop() {
             self.machine_st.ball = ball;
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn get_current_block(&mut self) {
         let addr = self.machine_st.registers[1];
 
@@ -6401,7 +6401,7 @@ impl Machine {
         self.machine_st.unify_fixnum(block, addr);
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn get_current_scc_block(&mut self) {
         let addr = self.machine_st.registers[1];
 
@@ -6411,7 +6411,7 @@ impl Machine {
         self.machine_st.unify_fixnum(block, addr);
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn get_b_value(&mut self) {
         /* FIXME this is not safe */
         let n = unsafe { Fixnum::build_with_unchecked(i64::try_from(self.machine_st.b).unwrap()) }
@@ -6420,7 +6420,7 @@ impl Machine {
             .unify_fixnum(n, self.machine_st.registers[1]);
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn get_cut_point(&mut self) {
         /* FIXME this is not safe */
         let n = unsafe { Fixnum::build_with_unchecked(i64::try_from(self.machine_st.b0).unwrap()) }
@@ -6429,7 +6429,7 @@ impl Machine {
             .unify_fixnum(n, self.machine_st.registers[1]);
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn next_ep(&mut self) {
         let first_arg = self.deref_register(1);
 
@@ -6508,7 +6508,7 @@ impl Machine {
         );
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn points_to_continuation_reset_marker(&mut self) {
         let addr = self.deref_register(1);
 
@@ -6525,7 +6525,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn quoted_token(&mut self) {
         let addr = self.deref_register(1);
 
@@ -6561,7 +6561,7 @@ impl Machine {
         );
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn read_query_term(&mut self) -> CallResult {
         match self.user_input.tag() {
             ArenaHeaderTag::ByteStream | ArenaHeaderTag::ReadlineStream => self.user_input.reset(),
@@ -6593,7 +6593,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn read_term(&mut self) -> CallResult {
         unsafe { read_line::set_prompt(false) };
 
@@ -6619,7 +6619,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     fn read_term_and_write_to_heap(
         &mut self,
         atom_or_string: AtomOrString,
@@ -6654,7 +6654,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn read_from_chars(&mut self) -> CallResult {
         if let Some(atom_or_string) = self
             .machine_st
@@ -6673,7 +6673,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn read_term_from_chars(&mut self) -> CallResult {
         if let Some(atom_or_string) = self
             .machine_st
@@ -6695,7 +6695,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn reset_block(&mut self) {
         let addr = self.deref_register(1);
 
@@ -6709,7 +6709,7 @@ impl Machine {
         );
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn reset_scc_block(&mut self) {
         let addr = self.deref_register(1);
 
@@ -6723,7 +6723,7 @@ impl Machine {
         );
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn reset_continuation_marker(&mut self) {
         let h = self.machine_st.heap.cell_len();
 
@@ -6736,12 +6736,12 @@ impl Machine {
         );
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn set_ball(&mut self) {
         self.machine_st.set_ball();
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn set_seed(&mut self) {
         let seed = self.deref_register(1);
 
@@ -6769,7 +6769,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn sleep(&mut self) -> CallResult {
         let time = self.deref_register(1);
 
@@ -6803,7 +6803,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn socket_client_open(&mut self) -> CallResult {
         let addr = self.deref_register(1);
         let port = self.deref_register(2);
@@ -6906,7 +6906,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn socket_server_open(&mut self) -> CallResult {
         let addr = self.deref_register(1);
         let socket_atom = cell_as_atom_cell!(addr).get_name();
@@ -6979,7 +6979,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn socket_server_accept(&mut self) -> CallResult {
         let alias = self.machine_st.registers[4];
         let eof_action = self.machine_st.registers[5];
@@ -7059,7 +7059,7 @@ impl Machine {
     }
 
     #[cfg(feature = "tls")]
-    #[inline(always)]
+    #[inline]
     pub(crate) fn tls_client_connect(&mut self) -> CallResult {
         if let Some(hostname) = self
             .machine_st
@@ -7102,7 +7102,7 @@ impl Machine {
     }
 
     #[cfg(feature = "tls")]
-    #[inline(always)]
+    #[inline]
     pub(crate) fn tls_accept_client(&mut self) -> CallResult {
         let pkcs12 = self.string_encoding_bytes(self.machine_st.registers[1], atom!("octet"));
 
@@ -7157,7 +7157,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn socket_server_close(&mut self) -> CallResult {
         let culprit = self.deref_register(1);
 
@@ -7172,7 +7172,7 @@ impl Machine {
         Err(self.machine_st.error_form(err, stub))
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn set_stream_position(&mut self) -> CallResult {
         let mut stream = self.machine_st.get_stream_or_alias(
             self.machine_st.registers[1],
@@ -7222,7 +7222,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn stream_property(&mut self) -> CallResult {
         let mut stream = self.machine_st.get_stream_or_alias(
             self.machine_st.registers[1],
@@ -7305,7 +7305,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn store_global_var(&mut self) {
         let key = cell_as_atom!(self.deref_register(1));
 
@@ -7330,7 +7330,7 @@ impl Machine {
         self.indices.global_variables.insert(key, (ball, None));
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn store_backtrackable_global_var(&mut self) {
         let key = cell_as_atom!(self.deref_register(1));
         let new_value = self.deref_register(2);
@@ -7356,7 +7356,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn term_attributed_variables(&mut self) {
         if self.machine_st.registers[1].is_constant() {
             let a2 = self.deref_register(2);
@@ -7381,7 +7381,7 @@ impl Machine {
         unify_fn!(self.machine_st, self.machine_st.registers[2], outcome);
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn term_variables(&mut self) {
         let stored_v = self.deref_register(1);
         let a2 = self.deref_register(2);
@@ -7420,7 +7420,7 @@ impl Machine {
         unify_fn!(self.machine_st, a2, outcome);
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn term_variables_under_max_depth(&mut self) {
         // Term, MaxDepth, VarList
         let max_depth =
@@ -7433,7 +7433,7 @@ impl Machine {
         );
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn truncate_lifted_heap_to(&mut self) {
         let a1 = self.deref_register(1);
         let lh_offset = unsafe { a1.to_fixnum_or_cut_point_unchecked() }.get_num() as usize;
@@ -7441,7 +7441,7 @@ impl Machine {
         self.machine_st.lifted_heap.truncate(lh_offset);
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn unify_with_occurs_check(&mut self) {
         let a1 = self.machine_st.registers[1];
         let a2 = self.machine_st.registers[2];
@@ -7449,7 +7449,7 @@ impl Machine {
         unify_with_occurs_check!(&mut self.machine_st, a1, a2);
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn unwind_environments(&mut self) -> bool {
         let mut e = self.machine_st.e;
         let mut cp = self.machine_st.cp;
@@ -7515,7 +7515,7 @@ impl Machine {
         )
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn wam_instructions(&mut self) -> CallResult {
         let module_name = cell_as_atom!(self.deref_register(1));
         let name = cell_as_atom!(self.deref_register(2));
@@ -7577,7 +7577,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn inlined_instructions(&mut self) {
         let index_ptr = self.deref_register(1);
         let index_ptr = match Number::try_from((index_ptr, &self.machine_st.arena.f64_tbl)) {
@@ -7598,7 +7598,7 @@ impl Machine {
         unify!(self.machine_st, listing, listing_var);
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn write_term(&mut self) -> CallResult {
         let mut stream = self.machine_st.get_stream_or_alias(
             self.machine_st.registers[1],
@@ -7664,7 +7664,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn write_term_to_chars(&mut self) -> CallResult {
         let printer = match self.machine_st.write_term(&self.indices.op_dir)? {
             None => {
@@ -7693,7 +7693,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn scryer_prolog_version(&mut self) {
         use git_version::git_version;
 
@@ -7706,7 +7706,7 @@ impl Machine {
         unify!(self.machine_st, cstr_cell, self.machine_st.registers[1]);
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn crypto_random_byte(&mut self) {
         #[cfg(feature = "crypto-full")]
         {
@@ -7737,7 +7737,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn crypto_data_hash(&mut self) {
         let encoding = cell_as_atom!(self.deref_register(2));
         let bytes = self.string_encoding_bytes(self.machine_st.registers[1], encoding);
@@ -7906,7 +7906,7 @@ impl Machine {
         unify!(self.machine_st, self.machine_st.registers[3], ints_list);
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn crypto_hmac(&mut self) {
         let stub_gen = || functor_stub(atom!("crypto_data_hash"), 3);
 
@@ -7954,7 +7954,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn crypto_data_hkdf(&mut self) {
         let stub1_gen = || functor_stub(atom!("crypto_data_hkdf"), 4);
 
@@ -8037,7 +8037,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn crypto_password_hash(&mut self) {
         let stub1_gen = || functor_stub(atom!("crypto_password_hash"), 3);
 
@@ -8106,7 +8106,7 @@ impl Machine {
     }
 
     #[cfg(feature = "crypto-full")]
-    #[inline(always)]
+    #[inline]
     pub(crate) fn crypto_data_encrypt(&mut self) {
         let encoding = cell_as_atom!(self.deref_register(3));
 
@@ -8159,7 +8159,7 @@ impl Machine {
     }
 
     #[cfg(feature = "crypto-full")]
-    #[inline(always)]
+    #[inline]
     pub(crate) fn crypto_data_decrypt(&mut self) {
         let data = self.string_encoding_bytes(self.machine_st.registers[1], atom!("octet"));
         let encoding = cell_as_atom!(self.deref_register(5));
@@ -8221,7 +8221,7 @@ impl Machine {
         );
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn crypto_curve_scalar_mult(&mut self) {
         let stub_gen = || functor_stub(atom!("crypto_curve_scalar_mult"), 4);
 
@@ -8244,7 +8244,7 @@ impl Machine {
         unify!(self.machine_st, self.machine_st.registers[4], uncompressed);
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn ed25519_seed_to_public_key(&mut self) {
         let stub_gen = || functor_stub(atom!("ed25519_seed_keypair"), 2);
 
@@ -8266,7 +8266,7 @@ impl Machine {
         );
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn ed25519_sign_raw(&mut self) {
         let stub_gen = || functor_stub(atom!("ed25519_sign"), 4);
 
@@ -8294,7 +8294,7 @@ impl Machine {
         unify!(self.machine_st, self.machine_st.registers[4], sig_list);
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn ed25519_verify_raw(&mut self) {
         let stub_gen = || functor_stub(atom!("ed25519_verify"), 4);
 
@@ -8311,7 +8311,7 @@ impl Machine {
         self.machine_st.fail = !pkey.verify_raw(&signature, &data);
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn curve25519_scalar_mult(&mut self) {
         let stub_gen = || functor_stub(atom!("curve25519_scalar_mult"), 3);
 
@@ -8332,7 +8332,7 @@ impl Machine {
         unify!(self.machine_st, self.machine_st.registers[3], string);
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn first_non_octet(&mut self) {
         let addr = self.deref_register(1);
 
@@ -8351,7 +8351,7 @@ impl Machine {
         self.machine_st.fail = true;
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn load_html(&mut self) -> Result<(), AllocError> {
         if let Some(string) = self
             .machine_st
@@ -8380,7 +8380,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn load_xml(&mut self) -> Result<(), AllocError> {
         if let Some(string) = self
             .machine_st
@@ -8407,7 +8407,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn get_env(&mut self) {
         if let Some(key) = self
             .machine_st
@@ -8431,7 +8431,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn set_env(&mut self) {
         let key = self
             .machine_st
@@ -8446,7 +8446,7 @@ impl Machine {
         unsafe { env::set_var(&*key.as_str(), &*value.as_str()) };
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn unset_env(&mut self) {
         let key = self
             .machine_st
@@ -8456,7 +8456,7 @@ impl Machine {
         unsafe { env::remove_var(&*key.as_str()) };
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn pid(&mut self) {
         let pid = process::id();
 
@@ -8475,7 +8475,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn shell(&mut self) {
         // shell executes a command in a system shell
         // the code looks for a SHELL env var to do it in a UNIX-style
@@ -8952,7 +8952,7 @@ impl Machine {
         Err(self.machine_st.error_form(err, stub_gen()))
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn chars_base64(&mut self) -> CallResult {
         let padding = cell_as_atom!(self.deref_register(3));
         let charset = cell_as_atom!(self.deref_register(4));
@@ -9006,7 +9006,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn load_library_as_stream(&mut self) -> CallResult {
         let library_name = cell_as_atom!(self.deref_register(1));
 
@@ -9047,7 +9047,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn devour_whitespace(&mut self) -> CallResult {
         let mut stream = self.machine_st.get_stream_or_alias(
             self.machine_st.registers[1],
@@ -9078,29 +9078,29 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn is_sto_enabled(&mut self) {
         let a1 = self.deref_register(1);
         self.machine_st
             .unify_atom(self.machine_st.occurs_check.flag_value(), a1);
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn set_sto_as_unify(&mut self) {
         self.machine_st.occurs_check = &Sto;
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn set_nsto_as_unify(&mut self) {
         self.machine_st.occurs_check = &Nsto;
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn set_sto_with_error_as_unify(&mut self) {
         self.machine_st.occurs_check = &StoError;
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn home_directory(&mut self) {
         let path = match dirs_next::home_dir() {
             Some(path) => path,
@@ -9127,7 +9127,7 @@ impl Machine {
 
     pub(crate) fn debug_hook(&mut self) {}
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn pop_count(&mut self) {
         let number = self.deref_register(1);
         let pop_count = integer_as_cell!(match Number::try_from((

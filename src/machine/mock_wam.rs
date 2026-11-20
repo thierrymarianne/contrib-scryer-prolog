@@ -167,22 +167,22 @@ impl<'a> CopierTarget for TermCopyingMockWAM<'a> {
         self.wam.machine_st.heap.cell_len()
     }
 
-    #[inline(always)]
+    #[inline]
     fn copy_pstr_to_threshold(&mut self, pstr_loc: usize) -> Result<usize, AllocError> {
         self.wam.machine_st.heap.copy_pstr_within(pstr_loc)
     }
 
-    #[inline(always)]
+    #[inline]
     fn as_slice_from<'b>(&'b self, from: usize) -> Box<dyn Iterator<Item = u8> + 'b> {
         Box::new(self.wam.machine_st.heap.as_slice()[from..].iter().cloned())
     }
 
-    #[inline(always)]
+    #[inline]
     fn reserve(&mut self, num_cells: usize) -> Result<HeapWriter<'_>, AllocError> {
         self.wam.machine_st.heap.reserve(num_cells)
     }
 
-    #[inline(always)]
+    #[inline]
     fn copy_slice_to_end(&mut self, bounds: Range<usize>) -> Result<(), AllocError> {
         self.wam.machine_st.heap.copy_slice_to_end(bounds)
     }

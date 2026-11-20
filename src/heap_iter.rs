@@ -349,7 +349,7 @@ impl Iterator for ParallelHeapIter<'_> {
     }
 }
 
-#[inline(always)]
+#[inline]
 pub fn eager_stackful_preorder_iter(
     heap: &mut Heap,
     value: HeapCellValue,
@@ -551,7 +551,7 @@ pub trait ListElisionPolicy {
 pub struct ListElider {}
 
 impl ListElisionPolicy for ListElider {
-    #[inline(always)]
+    #[inline]
     fn elide_lists() -> bool {
         true
     }
@@ -561,7 +561,7 @@ impl ListElisionPolicy for ListElider {
 pub struct NonListElider {}
 
 impl ListElisionPolicy for NonListElider {
-    #[inline(always)]
+    #[inline]
     fn elide_lists() -> bool {
         false
     }
@@ -835,7 +835,7 @@ impl<'a, ElideLists: ListElisionPolicy> Iterator for StackfulPreOrderHeapIter<'a
     }
 }
 
-#[inline(always)]
+#[inline]
 pub(crate) fn cycle_detecting_stackless_preorder_iter(
     heap: &'_ mut Heap,
     start: usize,
@@ -845,7 +845,7 @@ pub(crate) fn cycle_detecting_stackless_preorder_iter(
     CycleDetectingIter::new(heap, start)
 }
 
-#[inline(always)]
+#[inline]
 pub(crate) fn stackful_preorder_iter<'a, ElideLists: ListElisionPolicy>(
     heap: &'a mut Heap,
     stack: &'a mut Stack,
@@ -929,7 +929,7 @@ impl<Iter: FocusedHeapIter> Iterator for PostOrderIterator<Iter> {
 }
 
 impl<Iter: FocusedHeapIter> FocusedHeapIter for PostOrderIterator<Iter> {
-    #[inline(always)]
+    #[inline]
     fn focus(&self) -> IterStackLoc {
         self.focus
     }
@@ -976,7 +976,7 @@ mod tests {
     pub(crate) type RightistPostOrderHeapIter<'a> =
         PostOrderIterator<StacklessPreOrderHeapIter<'a, IteratorUMP>>;
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn stackless_preorder_iter(
         heap: &mut Heap,
         start: usize,

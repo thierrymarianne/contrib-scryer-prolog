@@ -591,7 +591,7 @@ impl Heap {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     unsafe fn grow(&mut self) -> bool {
         unsafe { self.inner.grow() }
     }

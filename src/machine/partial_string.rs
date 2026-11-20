@@ -66,7 +66,7 @@ impl<'a> HeapPStrIter<'a> {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn focus(&self) -> usize {
         self.brent_st.hare
     }
@@ -230,7 +230,7 @@ impl<'a> HeapPStrIter<'a> {
 impl Iterator for HeapPStrIter<'_> {
     type Item = PStrIteratee;
 
-    #[inline(always)]
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         self.stepper.step(self)
     }

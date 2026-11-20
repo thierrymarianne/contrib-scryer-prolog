@@ -164,14 +164,14 @@ pub struct VariableRecords(Vec<VariableRecord>);
 impl Deref for VariableRecords {
     type Target = Vec<VariableRecord>;
 
-    #[inline(always)]
+    #[inline]
     fn deref(&self) -> &Self::Target {
         &self.0
     }
 }
 
 impl DerefMut for VariableRecords {
-    #[inline(always)]
+    #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0
     }

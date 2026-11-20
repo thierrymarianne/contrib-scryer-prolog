@@ -402,7 +402,7 @@ impl<'a> ClauseIterator<'a> {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn in_tail_position(&self) -> bool {
         self.remaining_chunks_on_stack == 0
     }

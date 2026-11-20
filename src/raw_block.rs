@@ -30,17 +30,17 @@ impl PtrCellTrait for Cell<*mut u8> {
         Cell::new(val)
     }
 
-    #[inline(always)]
+    #[inline]
     fn get(&self) -> *mut u8 {
         Cell::get(self)
     }
 
-    #[inline(always)]
+    #[inline]
     fn set(&mut self, val: *mut u8) {
         Cell::set(self, val)
     }
 
-    #[inline(always)]
+    #[inline]
     fn try_update(&self, cb: impl Fn(*mut u8) -> Option<*mut u8>) -> Result<*mut u8, *mut u8> {
         let val = Cell::get(self);
         if let Some(new_val) = cb(val) {
@@ -57,12 +57,12 @@ impl PtrCellTrait for AtomicPtr<u8> {
         AtomicPtr::new(val)
     }
 
-    #[inline(always)]
+    #[inline]
     fn get(&self) -> *mut u8 {
         self.load(Ordering::Acquire)
     }
 
-    #[inline(always)]
+    #[inline]
     fn set(&mut self, val: *mut u8) {
         *self.get_mut() = val;
     }
@@ -264,7 +264,7 @@ impl<T: RawBlockTraits, C: RawBlockConcurrency> RawBlock<T, C> {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     fn debug_check_invariants(&self) {
         if cfg!(debug_assertions) {
             assert!(

@@ -80,7 +80,7 @@ impl OpDeclSpec {
         matches!(self, Self::XFX | Self::YFX | Self::FX)
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn fixity(self) -> Fixity {
         match self {
             XFY | XFX | YFX => Fixity::In,
@@ -755,7 +755,7 @@ impl Literal {
 pub struct VarPtr(Rc<RefCell<Var>>);
 
 impl Hash for VarPtr {
-    #[inline(always)]
+    #[inline]
     fn hash<H: Hasher>(&self, hasher: &mut H) {
         self.borrow().hash(hasher)
     }
@@ -764,19 +764,19 @@ impl Hash for VarPtr {
 impl Deref for VarPtr {
     type Target = RefCell<Var>;
 
-    #[inline(always)]
+    #[inline]
     fn deref(&self) -> &Self::Target {
         self.0.deref()
     }
 }
 
 impl VarPtr {
-    #[inline(always)]
+    #[inline]
     pub(crate) fn borrow(&self) -> Ref<'_, Var> {
         self.0.borrow()
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn borrow_mut(&self) -> RefMut<'_, Var> {
         self.0.borrow_mut()
     }
@@ -795,21 +795,21 @@ impl VarPtr {
 }
 
 impl From<Var> for VarPtr {
-    #[inline(always)]
+    #[inline]
     fn from(value: Var) -> VarPtr {
         VarPtr(Rc::new(RefCell::new(value)))
     }
 }
 
 impl From<String> for VarPtr {
-    #[inline(always)]
+    #[inline]
     fn from(value: String) -> VarPtr {
         VarPtr::from(Var::from(value))
     }
 }
 
 impl From<&str> for VarPtr {
-    #[inline(always)]
+    #[inline]
     fn from(value: &str) -> VarPtr {
         VarPtr::from(value.to_owned())
     }
@@ -823,14 +823,14 @@ pub enum Var {
 }
 
 impl From<String> for Var {
-    #[inline(always)]
+    #[inline]
     fn from(value: String) -> Var {
         Var::Named(Rc::new(value))
     }
 }
 
 impl From<&str> for Var {
-    #[inline(always)]
+    #[inline]
     fn from(value: &str) -> Var {
         Var::Named(Rc::new(value.to_owned()))
     }
@@ -838,7 +838,7 @@ impl From<&str> for Var {
 
 impl Var {
     #[allow(clippy::inherent_to_string)]
-    #[inline(always)]
+    #[inline]
     pub fn to_string(&self) -> String {
         match self {
             Var::InSitu(n) | Var::Generated(n) => format!("_{n}"),

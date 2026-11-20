@@ -196,7 +196,7 @@ impl fmt::Debug for MachineState {
 impl Index<RegType> for MachineState {
     type Output = HeapCellValue;
 
-    #[inline(always)]
+    #[inline]
     fn index(&self, reg: RegType) -> &Self::Output {
         match reg {
             RegType::Temp(temp) => &self.registers[temp],
@@ -209,7 +209,7 @@ impl Index<RegType> for MachineState {
 }
 
 impl IndexMut<RegType> for MachineState {
-    #[inline(always)]
+    #[inline]
     fn index_mut(&mut self, reg: RegType) -> &mut Self::Output {
         match reg {
             RegType::Temp(temp) => &mut self.registers[temp],
@@ -339,61 +339,61 @@ impl<'a> CopyTerm<'a> {
 impl<'a> Index<usize> for CopyTerm<'a> {
     type Output = HeapCellValue;
 
-    #[inline(always)]
+    #[inline]
     fn index(&self, index: usize) -> &Self::Output {
         &self.state.heap[index]
     }
 }
 
 impl<'a> IndexMut<usize> for CopyTerm<'a> {
-    #[inline(always)]
+    #[inline]
     fn index_mut(&mut self, index: usize) -> &mut Self::Output {
         &mut self.state.heap[index]
     }
 }
 
 impl<'a> CopierTarget for CopyTerm<'a> {
-    #[inline(always)]
+    #[inline]
     fn store(&self, value: HeapCellValue) -> HeapCellValue {
         self.state.store(value)
     }
 
-    #[inline(always)]
+    #[inline]
     fn deref(&self, value: HeapCellValue) -> HeapCellValue {
         self.state.deref(value)
     }
 
-    #[inline(always)]
+    #[inline]
     fn push_attr_var_queue(&mut self, attr_var_loc: usize) {
         self.state.attr_var_init.attr_var_queue.push(attr_var_loc);
     }
 
-    #[inline(always)]
+    #[inline]
     fn stack(&mut self) -> &mut Stack {
         &mut self.state.stack
     }
 
-    #[inline(always)]
+    #[inline]
     fn threshold(&self) -> usize {
         self.state.heap.cell_len()
     }
 
-    #[inline(always)]
+    #[inline]
     fn as_slice_from<'b>(&'b self, from: usize) -> Box<dyn Iterator<Item = u8> + 'b> {
         Box::new(self.state.heap.as_slice()[from..].iter().cloned())
     }
 
-    #[inline(always)]
+    #[inline]
     fn copy_pstr_to_threshold(&mut self, pstr_loc: usize) -> Result<usize, AllocError> {
         self.state.heap.copy_pstr_within(pstr_loc)
     }
 
-    #[inline(always)]
+    #[inline]
     fn reserve(&mut self, num_cells: usize) -> Result<HeapWriter<'_>, AllocError> {
         self.state.heap.reserve(num_cells)
     }
 
-    #[inline(always)]
+    #[inline]
     fn copy_slice_to_end(&mut self, bounds: Range<usize>) -> Result<(), AllocError> {
         self.state.heap.copy_slice_to_end(bounds)
     }
@@ -452,7 +452,7 @@ impl<'a> CopierTarget for CopyBallTerm<'a> {
         self.heap.cell_len() + self.stub.cell_len()
     }
 
-    #[inline(always)]
+    #[inline]
     fn push_attr_var_queue(&mut self, attr_var_loc: usize) {
         self.attr_var_queue.push(attr_var_loc);
     }
@@ -624,7 +624,7 @@ impl MachineState {
         self.error_form(err, stub)
     }
 
-    #[inline(always)]
+    #[inline]
     pub(super) fn call_at_index(&mut self, arity: usize, p: usize) {
         self.cp = self.p + 1;
         self.p = p;
@@ -634,7 +634,7 @@ impl MachineState {
         self.b0 = self.b;
     }
 
-    #[inline(always)]
+    #[inline]
     pub(super) fn execute_at_index(&mut self, arity: usize, p: usize) {
         self.p = p;
         self.oip = 0;
@@ -643,7 +643,7 @@ impl MachineState {
         self.b0 = self.b;
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn neck_cut(&mut self) {
         let b = self.b;
         let b0 = self.b0;
@@ -1057,7 +1057,7 @@ impl MachineState {
         (name, usize::try_from(arity.get_num()).unwrap())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(super) fn cut_body(&mut self, value: HeapCellValue) {
         let b = self.b;
 
@@ -1075,7 +1075,7 @@ impl MachineState {
         );
     }
 
-    #[inline(always)]
+    #[inline]
     pub(super) fn cut_prev_body(&mut self, value: HeapCellValue) {
         let b = self.b;
 
@@ -1125,7 +1125,7 @@ impl CWIL {
         self.local_count
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn remove_limit(&mut self, block: usize) -> u128 {
         if let Some((_, bl)) = self.limits.last()
             && bl == &block
@@ -1136,14 +1136,14 @@ impl CWIL {
         self.local_count
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn reset(&mut self) {
         self.local_count = 0;
         self.limits.clear();
         self.inference_limit_exceeded = false;
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         self.limits.is_empty()
     }

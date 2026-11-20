@@ -102,14 +102,14 @@ pub enum RootIterationPolicy {
 }
 
 impl RootIterationPolicy {
-    #[inline(always)]
+    #[inline]
     pub fn iterable(&self) -> bool {
         matches!(self, RootIterationPolicy::Iterated)
     }
 }
 
 impl ChunkType {
-    #[inline(always)]
+    #[inline]
     pub fn to_gen_context(self, chunk_num: usize) -> GenContext {
         match self {
             ChunkType::Head => GenContext::Head,
@@ -118,7 +118,7 @@ impl ChunkType {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn is_last(self) -> bool {
         self == ChunkType::Last
     }
@@ -177,7 +177,7 @@ impl PartialEq for BranchNumberInner {
 impl Eq for BranchNumberInner {}
 
 impl Hash for BranchNumberInner {
-    #[inline(always)]
+    #[inline]
     fn hash<H: Hasher>(&self, hasher: &mut H) {
         self.branch_num.hash(hasher)
     }
@@ -238,14 +238,14 @@ pub struct ChunkedTermVec {
 impl Deref for ChunkedTermVec {
     type Target = VecDeque<ChunkedTerms>;
 
-    #[inline(always)]
+    #[inline]
     fn deref(&self) -> &Self::Target {
         &self.chunk_vec
     }
 }
 
 impl DerefMut for ChunkedTermVec {
-    #[inline(always)]
+    #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.chunk_vec
     }
