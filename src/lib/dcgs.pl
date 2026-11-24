@@ -265,7 +265,7 @@ seqq([Es|Ess]) --> seq(Es), seqq(Ess).
        ;  freeze:get_atts(S1, frozen(Goal)),
           nonvar(Goal),
           Goal = pio:render_step(_,_,_,_) ->
-          true % for JJ
+          freeze:put_atts(S1, -frozen(Goal))
        ;  ...(S1,S) % does this ever happen?
        )
     ).
