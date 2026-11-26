@@ -244,12 +244,16 @@ seqq([Es|Ess]) --> seq(Es), seqq(Ess).
 %% ...//
 %
 % Describes an arbitrary number of elements
-...(Cs0,Cs) :-
-   Cs0 == [],
+...(Xs0, Xs) :-
+   Xs == [],
    !,
-   Cs0 = Cs.
-... --> [] | [_], ... .
+   '$skip_max_list'(_, _, Xs0,Xs1),
+   ...+(Xs1,Xs).
+...(Xs0, Xs) :-
+   ...+(Xs0,Xs).
 
+...+(Xs,Xs).
+...+([_|Xs0],Xs) :- ...+(Xs0,Xs).
 
 %% ...@ //0
 %
