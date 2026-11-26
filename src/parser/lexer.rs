@@ -445,18 +445,7 @@ impl<'a, R: GraphemeRead> Lexer<'a, R> {
     fn get_non_quote_grapheme(&mut self, at: usize) -> Result<CompactString, ParserError> {
         let g = self.peek_grapheme(at)?;
 
-        if is_graphic_grapheme(g) || g.is_alphanumeric_grapheme() || is_solo_grapheme(g) || g == " "
-        {
-            let g = CompactString::new(g);
-            self.skip_graphemes_up_to(at)?;
-            self.skip_grapheme()?;
-            Ok(g)
-        } else {
-            if !is_backslash_grapheme(g) {
-                let c = g.to_string();
-                return Err(self.unexpected_grapheme(c));
-            }
-
+        if is_backslash_grapheme(g) {
             self.skip_graphemes_up_to(at)?;
             self.skip_grapheme()?;
             let g = self.peek_grapheme(0)?;
@@ -475,6 +464,16 @@ impl<'a, R: GraphemeRead> Lexer<'a, R> {
                 self.get_control_escape_sequence()
             }
             .map(|c| CompactString::from_iter(std::iter::once(c)))
+        } else {
+            if g == "\n" || g == "\t" {
+                let c = g.to_string();
+                return Err(self.unexpected_grapheme(c));
+            }
+
+            let g = CompactString::new(g);
+            self.skip_graphemes_up_to(at)?;
+            self.skip_grapheme()?;
+            Ok(g)
         }
     }
 
