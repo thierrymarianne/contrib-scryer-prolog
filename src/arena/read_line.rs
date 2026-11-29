@@ -15,9 +15,9 @@ use rustyline::{Config, Editor};
 use bstr::ByteSlice;
 use compact_str::*;
 
-use std::io::{self, BufRead, Cursor, Read, Write};
 #[cfg(feature = "repl")]
-use std::io::{Error, ErrorKind};
+use std::io::Error;
+use std::io::{self, BufRead, Cursor, ErrorKind, Read, Write};
 use std::sync::Arc;
 
 static mut PROMPT: bool = false;
@@ -26,6 +26,7 @@ const HISTORY_FILE: &str = ".scryer_history";
 
 #[derive(Debug)]
 pub(crate) struct ReadlineStream {
+    #[cfg(feature = "repl")]
     rl: Editor<Helper, DefaultHistory>,
     pending_input: Cursor<Vec<u8>>,
     #[allow(dead_code)]
@@ -93,7 +94,7 @@ impl ReadlineStream {
         #[cfg(not(feature = "repl"))]
         {
             ReadlineStream {
-                pending_input: Cursor::new(pending_input.to_owned()),
+                pending_input: Cursor::new(pending_input.as_bytes().to_vec()),
                 add_history,
             }
         }
@@ -186,7 +187,6 @@ impl ReadlineStream {
     fn save_history(&mut self) {}
 }
 
-#[cfg(feature = "repl")]
 impl Read for ReadlineStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self.pending_input.read(buf) {
@@ -199,7 +199,6 @@ impl Read for ReadlineStream {
     }
 }
 
-#[cfg(feature = "repl")]
 impl Write for ReadlineStream {
     fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
         Err(std::io::Error::new(
@@ -216,7 +215,6 @@ impl Write for ReadlineStream {
     }
 }
 
-#[cfg(feature = "repl")]
 impl GraphemeRead for ReadlineStream {
     fn read_grapheme(&mut self) -> io::Result<Option<CompactString>> {
         match self.peek_grapheme(0)?.map(CompactString::new) {
@@ -233,7 +231,10 @@ impl GraphemeRead for ReadlineStream {
             let pos = self.pending_input.position() as usize;
 
             if self.pending_input.get_ref().get(pos + at).is_none() {
-                self.call_readline()?;
+                if self.call_readline()? == 0 {
+                    return Ok(None);
+                }
+
                 unsafe { set_prompt(false) };
                 continue;
             } else {
@@ -283,6 +284,9 @@ impl PrologStream for ReadlineStream {
                     Err(e) => {
                         return Err(e);
                     }
+                    Ok(0) => {
+                        return Ok(None);
+                    }
                     _ => unsafe {
                         set_prompt(false);
                     },
@@ -307,5 +311,28 @@ impl PrologStream for ReadlineStream {
 
     fn mode(&self) -> Atom {
         atom!("read")
+    }
+}
+
+#[cfg(all(test, not(feature = "repl")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_pending_input_then_eof_without_repl() {
+        let mut stream = ReadlineStream::new("ab", false);
+
+        assert_eq!(stream.peek_char().unwrap(), Some('a'));
+        assert_eq!(stream.read_char().unwrap(), Some('a'));
+        assert_eq!(stream.read_grapheme().unwrap().as_deref(), Some("b"));
+        assert_eq!(stream.read_char().unwrap(), None);
+        assert_eq!(stream.peek_grapheme(0).unwrap(), None);
+        assert_eq!(stream.read(&mut [0; 4]).unwrap(), 0);
+    }
+
+    #[test]
+    fn peek_byte_on_empty_input_is_eof_without_repl() {
+        let mut stream = ReadlineStream::new("", false);
+        assert_eq!(stream.peek_byte().unwrap(), None);
     }
 }
