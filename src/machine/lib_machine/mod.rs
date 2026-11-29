@@ -123,37 +123,37 @@ impl Term {
     }
 
     /// Creates a conjunction, giving the atom `true` if empty.
-    pub fn conjunction(value: impl IntoIterator<Item = Term>) -> Self {
+    pub fn conjunction(
+        value: impl IntoIterator<Item = Term, IntoIter: DoubleEndedIterator>,
+    ) -> Self {
         Term::try_conjunction(value).unwrap_or(Term::atom("true"))
     }
 
     /// Creates a conjunction, giving `None` if empty.
-    pub fn try_conjunction(value: impl IntoIterator<Item = Term>) -> Option<Self> {
-        let mut iter = value.into_iter();
-        iter.next().map(|first| {
-            if let Some(rest) = Term::try_conjunction(iter) {
-                Term::compound(",", [first, rest])
-            } else {
-                first
-            }
-        })
+    pub fn try_conjunction(
+        value: impl IntoIterator<Item = Term, IntoIter: DoubleEndedIterator>,
+    ) -> Option<Self> {
+        value
+            .into_iter()
+            .rev()
+            .reduce(|acc, prev| Term::compound(",", [prev, acc]))
     }
 
     /// Creates a disjunction, giving the atom `false` if empty.
-    pub fn disjunction(value: impl IntoIterator<Item = Term>) -> Self {
+    pub fn disjunction(
+        value: impl IntoIterator<Item = Term, IntoIter: DoubleEndedIterator>,
+    ) -> Self {
         Term::try_disjunction(value).unwrap_or(Term::atom("false"))
     }
 
     /// Creates a disjunction, giving `None` if empty.
-    pub fn try_disjunction(value: impl IntoIterator<Item = Term>) -> Option<Self> {
-        let mut iter = value.into_iter();
-        iter.next().map(|first| {
-            if let Some(rest) = Term::try_disjunction(iter) {
-                Term::compound(";", [first, rest])
-            } else {
-                first
-            }
-        })
+    pub fn try_disjunction(
+        value: impl IntoIterator<Item = Term, IntoIter: DoubleEndedIterator>,
+    ) -> Option<Self> {
+        value
+            .into_iter()
+            .rev()
+            .reduce(|acc, prev| Term::compound(";", [prev, acc]))
     }
 }
 
