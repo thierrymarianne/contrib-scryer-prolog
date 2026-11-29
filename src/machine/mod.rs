@@ -262,6 +262,7 @@ impl Machine {
             }
 
             let stub_b = self.machine_st.b;
+            let e = self.machine_st.e;
             self.machine_st.cp = BREAK_FROM_DISPATCH_LOOP_LOC;
             self.machine_st.p = p;
 
@@ -270,6 +271,8 @@ impl Machine {
             if self.machine_st.b == stub_b {
                 // The synthetic choice point is only a dispatch-loop sentinel
                 // for this deterministic call; do not retain its stack frame.
+                // An uncaught exception backtracks to it with `e` still pointing
+                // at environment frames above `stub_b`, so restore `e` as well.
                 let stub_frame = self.machine_st.stack.index_or_frame(stub_b);
                 let b = stub_frame.prelude.b;
                 let b0 = stub_frame.prelude.b0;
@@ -278,6 +281,7 @@ impl Machine {
 
                 self.machine_st.b = b;
                 self.machine_st.b0 = b0;
+                self.machine_st.e = e;
                 self.machine_st.tr = tr;
                 self.machine_st.trail.truncate(tr);
                 self.machine_st.hb = h;

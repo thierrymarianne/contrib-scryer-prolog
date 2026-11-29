@@ -75,6 +75,40 @@ fn repeated_module_loads_keep_loader_state_and_stack_stable() {
     }
 }
 
+const UNCOMPILABLE_PROGRAM: &str = r#"
+    healthy(1).
+    broken(_, X) :- X is foo + 1.
+    sentinel.
+    "#;
+
+#[test]
+#[cfg_attr(miri, ignore = "it takes too long to run")]
+fn query_after_failed_module_load() {
+    let mut machine = MachineBuilder::default().build();
+
+    machine.load_module_string("facts", UNCOMPILABLE_PROGRAM);
+
+    let answers = machine
+        .run_query("catch(sentinel, _, fail).")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("query should execute");
+    assert_eq!(answers, [LeafAnswer::False]);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "it takes too long to run")]
+fn query_after_failed_module_consult() {
+    let mut machine = MachineBuilder::default().build();
+
+    machine.consult_module_string("facts", UNCOMPILABLE_PROGRAM);
+
+    let answers = machine
+        .run_query("catch(sentinel, _, fail).")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("query should execute");
+    assert_eq!(answers, [LeafAnswer::False]);
+}
+
 #[test]
 #[cfg_attr(miri, ignore = "it takes too long to run")]
 fn programmatic_query() {
