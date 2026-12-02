@@ -140,7 +140,7 @@ ouroboros = "0.18"
 [dev-dependencies]
 current_platform = "0.2.0"
 maplit = "1.0.2"
-serial_test = "3.5.0"
+serial_test = "4.0.1"
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dev-dependencies]
 criterion = "0.5.1"
