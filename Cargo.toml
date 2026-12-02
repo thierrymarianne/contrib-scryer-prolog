@@ -63,7 +63,7 @@ bytes = "1"
 chrono = "0.4.45"
 cpu-time = "1.0.0"
 crrl = "0.9.0"
-dashu = { version = "0.4.4", features = ["rand"] }
+dashu = { version = "0.6.2", features = ["rand"] }
 derive_more = "0.99.20"
 dirs-next = "2.0.0"
 divrem = "1.0.0"
@@ -79,7 +79,7 @@ num-order = { version = "1.2.0" }
 ordered-float = "5.5.1"
 phf = { version = "0.11", features = ["macros"] }
 puruspe = "0.4.4"
-rand = "0.8.8"
+rand = "0.10.4"
 ring = { version = "0.17.14", features = [
     "wasm32_unknown_unknown_js",
 ], optional = true }
