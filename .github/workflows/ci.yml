@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: 
+    branches:
       - master
       - rebis-dev
     tags:
@@ -36,14 +36,14 @@ jobs:
 
   read-msrv:
     runs-on: ubuntu-22.04
-    outputs: 
+    outputs:
       msrv: ${{ steps.read-declared-msrv.outputs.msrv }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - id: read-declared-msrv
         name: Read msrv from Cargo.toml rust_version field
         run: echo "msrv=$(cargo metadata  --no-deps --format-version  1 | jq -r '.packages[] | select(.name = "scryer-prolog") | ."rust_version"')" >>  "$GITHUB_OUTPUT"
-          
+
 
   build-test:
     runs-on: ${{ matrix.os }}
@@ -63,9 +63,9 @@ jobs:
           # Cargo.toml rust-version
           - { os: ubuntu-22.04,   rust-version: "${{ needs.read-msrv.outputs.msrv }}" ,  target: 'x86_64-unknown-linux-gnu' }
           - { os: ubuntu-22.04,   rust-version: beta,    target: 'x86_64-unknown-linux-gnu' }
-          - { os: ubuntu-22.04,   rust-version: nightly, target: 'x86_64-unknown-linux-gnu', miri: true, components: "miri" } 
+          - { os: ubuntu-22.04,   rust-version: nightly, target: 'x86_64-unknown-linux-gnu', miri: true, components: "miri" }
           # run miri for a big-endian target, with all features that are simple to get cross-compiled
-          - { os: ubuntu-22.04,   rust-version: nightly, target: 's390x-unknown-linux-gnu', miri: true, components: "miri", args: '--no-default-features --features=all-simple-cross', test-args: '--no-run --no-default-features --features=all-simple-cross' } 
+          - { os: ubuntu-22.04,   rust-version: nightly, target: 's390x-unknown-linux-gnu', miri: true, components: "miri", args: '--no-default-features --features=all-simple-cross', test-args: '--no-run --no-default-features --features=all-simple-cross' }
     defaults:
       run:
         shell: bash
@@ -112,11 +112,11 @@ jobs:
       - name: Install cargo-deb for creating debian packages
         if: ${{ matrix.publish && contains(matrix.target,  'linux') }}
         run: cargo install cargo-deb --force --locked
-        
+
       - name: Build release debian packages
         if: ${{ matrix.publish && contains(matrix.target,  'linux') }}
         run: cargo deb --target ${{ matrix.target }}
-        
+
       - name: Publish release binary artifact
         if: matrix.publish
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -186,9 +186,9 @@ jobs:
       - name: Install CLI tools
         run: |
           cargo install cargo2junit --force
-          version=`yq -ptoml -oj -r '.package[] | select(.name == "iai-callgrind") | .version' Cargo.lock`
-          echo installing iai-callgrind "$version"
-          cargo install iai-callgrind-runner --force --version "$version"
+          version=`yq -ptoml -oj -r '.package[] | select(.name == "gungraun") | .version' Cargo.lock`
+          echo installing gungraun "$version"
+          cargo install gungraun-runner --force --version "$version"
           sudo apt-get update -y
           sudo apt-get install valgrind -y
 
@@ -210,7 +210,7 @@ jobs:
 
       - run: cargo build --all-targets --release
       - run: cargo test --bench setup --release
-      - run: cargo bench --bench run_iai -- --save-summary=json
+      - run: cargo bench --bench run_gungraun -- --save-summary=json
       - run: cargo bench --bench run_criterion
       - run: cargo bench --bench run_criterion -- --profile-time 60
 
@@ -220,7 +220,7 @@ jobs:
           name: benchmark-results
           path: |
             target/criterion/*
-            target/iai/*
+            target/gungraun/*
             target/benchmark_inference_counts.json
 
   # Publish binaries when building for a tag

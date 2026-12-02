@@ -2,8 +2,8 @@
 mod setup;
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-mod iai {
-    use iai_callgrind::{library_benchmark, library_benchmark_group, main};
+mod gungraun {
+    use gungraun::{library_benchmark, library_benchmark_group, main};
 
     use scryer_prolog::LeafAnswer;
 
@@ -31,7 +31,7 @@ mod iai {
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn main() {
-    iai::call_main();
+    gungraun::call_main();
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
