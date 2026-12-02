@@ -2,6 +2,7 @@ use base64::Engine;
 use compact_str::CompactString;
 use dashu::integer::{Sign, UBig};
 use num_order::NumOrd;
+use rand::RngExt;
 
 use crate::arena::alloc::*;
 use crate::arena::opt_in_buf_reader::*;
@@ -4125,7 +4126,7 @@ impl Machine {
                     self.machine_st.fail = true;
                     return;
                 }
-                let value = self.rng.gen_range(lower..upper);
+                let value = self.rng.random_range(lower..upper);
                 // Safety:
                 // - lower and upper bounds are Fixnum values
                 // - value is inbetween lower and upper
@@ -4139,7 +4140,7 @@ impl Machine {
                     self.machine_st.fail = true;
                     return;
                 }
-                let value = self.rng.gen_range(lower..(*upper).clone());
+                let value = self.rng.random_range(lower..(*upper).clone());
                 Number::arena_from(value, &mut self.machine_st.arena)
             }
             (Ok(Number::Integer(lower)), Ok(Number::Fixnum(upper))) => {
@@ -4148,7 +4149,7 @@ impl Machine {
                     self.machine_st.fail = true;
                     return;
                 }
-                let value = self.rng.gen_range((*lower).clone()..upper);
+                let value = self.rng.random_range((*lower).clone()..upper);
                 Number::arena_from(value, &mut self.machine_st.arena)
             }
             (Ok(Number::Integer(lower)), Ok(Number::Integer(upper))) => {
@@ -4156,7 +4157,7 @@ impl Machine {
                     self.machine_st.fail = true;
                     return;
                 }
-                let value = self.rng.gen_range((*lower).clone()..(*upper).clone());
+                let value = self.rng.random_range((*lower).clone()..(*upper).clone());
                 Number::arena_from(value, &mut self.machine_st.arena)
             }
             _ => {
@@ -4178,7 +4179,7 @@ impl Machine {
 
     #[inline(always)]
     pub(crate) fn maybe(&mut self) {
-        self.machine_st.fail = self.rng.r#gen();
+        self.machine_st.fail = self.rng.random();
     }
 
     #[cfg(not(target_arch = "wasm32"))]

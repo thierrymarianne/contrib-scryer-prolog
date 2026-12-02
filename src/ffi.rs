@@ -665,9 +665,7 @@ impl ForeignFunctionTable {
         let mut ff_table: ForeignFunctionTable = Default::default();
         let library = unsafe { Library::new(library_name) }?;
         for function in functions {
-            let symbol_name: CString = CString::new(&*function.name.as_str())?;
-            let code_ptr: Symbol<*mut c_void> =
-                unsafe { library.get(symbol_name.as_bytes_with_nul()) }?;
+            let code_ptr: Symbol<*mut c_void> = unsafe { library.get(&*function.name.as_str()) }?;
             let args: Vec<_> = function.args.iter().map(FfiType::from_atom).collect();
             let return_type = FfiType::from_atom(&function.return_value);
 
