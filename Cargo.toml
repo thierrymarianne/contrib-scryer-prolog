@@ -64,7 +64,7 @@ chrono = "0.4.45"
 cpu-time = "1.0.0"
 crrl = "0.9.0"
 dashu = { version = "0.6.2", features = ["rand"] }
-derive_more = "0.99.20"
+derive_more = {version = "2.1.1", features = ["deref", "deref_mut"]}
 dirs-next = "2.0.0"
 divrem = "1.0.0"
 futures = "0.3"
