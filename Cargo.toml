@@ -145,7 +145,7 @@ serial_test = "3.5.0"
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dev-dependencies]
 criterion = "0.5.1"
 iai-callgrind = "0.12.3"
-trycmd = "0.15.11"
+trycmd = "1.2.1"
 
 [target.'cfg(not(any(target_os = "windows", all(target_arch = "wasm32", target_os = "unknown"))))'.dev-dependencies]
 pprof = { version = "0.13.0", features = ["criterion", "flamegraph"] }
