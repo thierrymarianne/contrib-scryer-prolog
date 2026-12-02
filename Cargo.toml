@@ -144,7 +144,7 @@ serial_test = "4.0.1"
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dev-dependencies]
 criterion = "0.5.1"
-iai-callgrind = "0.12.3"
+iai-callgrind = "0.16.1"
 trycmd = "1.2.1"
 
 [target.'cfg(not(any(target_os = "windows", all(target_arch = "wasm32", target_os = "unknown"))))'.dev-dependencies]
