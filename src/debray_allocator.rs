@@ -855,12 +855,12 @@ impl Allocator for DebrayAllocator {
     fn reset(&mut self) {
         self.perm_lb = 1;
         self.shallow_temp_mappings.clear();
-        self.in_use.clear();
+        self.in_use.make_empty();
         self.temp_free_list.clear();
     }
 
     fn reset_contents(&mut self) {
-        self.in_use.clear();
+        self.in_use.make_empty();
         self.shallow_temp_mappings.clear();
         self.temp_free_list.clear();
     }
