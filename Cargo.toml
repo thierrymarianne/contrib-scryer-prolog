@@ -77,7 +77,7 @@ libloading = "0.8"
 modular-bitfield = "0.13.1"
 num-order = { version = "1.2.0" }
 ordered-float = "5.5.1"
-phf = { version = "0.11", features = ["macros"] }
+phf = { version = "0.14", features = ["macros"] }
 puruspe = "0.4.4"
 rand = "0.10.4"
 ring = { version = "0.17.14", features = [
