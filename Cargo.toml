@@ -114,7 +114,7 @@ tokio = { version = "1.54.1", features = ["full"] }
 warp = { version = "0.3.7", features = ["tls"], optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-getrandom = { version = "0.2.17", features = ["js"] }
+getrandom = { version = "0.4.3", features = ["wasm_js"] }
 tokio = { version = "1.54.1", features = [
     "sync",
     "macros",
