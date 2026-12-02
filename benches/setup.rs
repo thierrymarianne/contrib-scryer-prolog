@@ -74,10 +74,9 @@ impl PrologBenchmark {
         let mut machine = self.make_machine();
         let query = self.query;
         move || {
-            use criterion::black_box;
-            black_box(
+            std::hint::black_box(
                 machine
-                    .run_query(black_box(query))
+                    .run_query(std::hint::black_box(query))
                     .collect::<Result<Vec<_>, _>>()
                     .unwrap(),
             )
