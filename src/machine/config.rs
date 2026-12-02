@@ -271,7 +271,8 @@ impl MachineBuilder {
             .streams
             .into_streams(&mut machine_st.arena, args.add_history);
 
-        let rng = StdRng::try_from_rng(&mut rand::rngs::SysRng).expect("should be able to initialize RNG");
+        let rng = StdRng::try_from_rng(&mut rand::rngs::SysRng)
+            .expect("should be able to initialize RNG");
 
         let mut wam = Machine {
             machine_st,
