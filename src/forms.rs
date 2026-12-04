@@ -1059,6 +1059,22 @@ impl PredicateSkeleton {
     }
 }
 
+trait HashWritable {
+    fn write_to_hash<H: Hasher>(self, hasher: &mut H);
+}
+
+impl HashWritable for u64 {
+    fn write_to_hash<H: Hasher>(self, hasher: &mut H) {
+        hasher.write_u64(self);
+    }
+}
+
+impl HashWritable for u32 {
+    fn write_to_hash<H: Hasher>(self, hasher: &mut H) {
+        hasher.write_u32(self);
+    }
+}
+
 impl HeapCellValue {
     // syntactic_hash and syntactic_eq are for hashing and comparing
     // HeapCellValue's as syntactic values shallowly for
@@ -1087,13 +1103,13 @@ impl HeapCellValue {
                 hasher.write_usize(2);
             }
             (HeapCellValueTag::Cons, cons_ptr) => {
-                let signed_int_hasher = |hasher: &mut H, sign, words: &[u64]| {
+                let signed_int_hasher = |hasher: &mut H, sign, words: &[dashu::integer::Word]| {
                     if matches!(sign, dashu::base::Sign::Negative) {
                         hasher.write_i8(-1);
                     }
 
                     for word in words.iter().copied() {
-                        hasher.write_u64(word);
+                        word.write_to_hash(hasher);
                     }
                 };
 
