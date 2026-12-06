@@ -75,6 +75,9 @@
               lockFile = ./Cargo.lock;
             };
             release = true;
+            # for tests-pl/pty_exec.py
+            nativeCheckInputs = [ pkgs.python3 ];
+            preCheck = "patchShebangs --build tests-pl";
           };
         };
       }
