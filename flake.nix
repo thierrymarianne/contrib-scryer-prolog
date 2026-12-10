@@ -35,10 +35,7 @@
       let 
         pkgs = import nixpkgs { inherit system overlays; };
         nativeBuildInputs = with pkgs; [ pkg-config ];
-        buildInputs = with pkgs; [ openssl ] ++
-                                 lib.optionals pkgs.stdenv.isDarwin [
-                                   pkgs.darwin.apple_sdk.frameworks.SystemConfiguration
-                                 ];
+        buildInputs = with pkgs; [ openssl ];
       in
       {
         devShells = {
@@ -78,6 +75,9 @@
               lockFile = ./Cargo.lock;
             };
             release = true;
+            # for tests-pl/pty_exec.py
+            nativeCheckInputs = [ pkgs.python3 ];
+            preCheck = "patchShebangs --build tests-pl";
           };
         };
       }
