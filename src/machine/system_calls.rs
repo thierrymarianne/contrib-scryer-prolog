@@ -5236,7 +5236,7 @@ impl Machine {
                     Some(result) => {
                         resource_error_call_result!(
                             self.machine_st,
-                            self.machine_st.heap.allocate_cstr(result.as_str())
+                            self.machine_st.heap.allocate_cstr(result.as_str().as_bytes())
                         );
                     }
                     None => {
