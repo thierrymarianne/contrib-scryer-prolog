@@ -187,6 +187,34 @@ async fn http_open_hanging() {
     );
 }
 
+// A server that announces more body than it sends: status and headers
+// arrive, then the connection closes mid-body. http_open/3 must fail the
+// goal, not unwrap an Err and abort the process.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg(all(feature = "http", not(target_arch = "wasm32")))]
+#[cfg_attr(miri, ignore = "it takes too long to run")]
+async fn http_open_truncated_response_body_fails_cleanly() {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut request = [0u8; 1024];
+        let _ = socket.read(&mut request);
+        let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\ntruncated");
+        // dropping the socket closes the connection 991 bytes early
+    });
+
+    load_module_test_with_input(
+        "tests-pl/http_open-truncated-body.pl",
+        format!("address(\"http://127.0.0.1:{port}/\")."),
+        "http_open_failed_cleanly\n",
+    );
+
+    server.join().unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[cfg(all(feature = "http", not(target_arch = "wasm32")))]
 #[cfg_attr(miri, ignore = "it takes too long to run")]
