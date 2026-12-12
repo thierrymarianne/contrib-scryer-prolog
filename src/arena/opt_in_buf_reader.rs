@@ -215,6 +215,62 @@ fn resolve_boundary<R: Read>(
     }
 }
 
+/// What the bytes at the start of a slice amount to.
+///
+/// bstr::decode_utf8 reports a *truncated but valid* prefix the same way
+/// it reports genuinely invalid bytes: (None, n) with n > 0. Both readers
+/// below need to tell those apart -- one calls for another byte, the other
+/// for a replacement character -- and deciding on the decode alone yields
+/// one replacement per continuation byte, so every multi-byte character
+/// read through here comes back as two to four replacements.
+///
+/// str::from_utf8's error carries the distinction: error_len() is None
+/// only when the input ends mid-codepoint.
+#[derive(Debug, PartialEq)]
+pub(in crate::arena) enum FirstChar {
+    /// A whole codepoint, and how many bytes it occupies.
+    Char(char, usize),
+    /// A prefix of a codepoint: more bytes are needed to tell.
+    Incomplete,
+    /// Not a codepoint, and how many bytes to step over.
+    Invalid(usize),
+}
+
+pub(in crate::arena) fn first_char(slice: &[u8]) -> FirstChar {
+    // No codepoint is longer than four bytes, so nothing beyond the
+    // fourth can change what the first character is.
+    let head = &slice[..slice.len().min(4)];
+
+    if head.is_empty() {
+        return FirstChar::Incomplete;
+    }
+
+    match std::str::from_utf8(head) {
+        Ok(decoded) => match decoded.chars().next() {
+            Some(c) => FirstChar::Char(c, c.len_utf8()),
+            None => FirstChar::Incomplete,
+        },
+        Err(error) if error.valid_up_to() > 0 => {
+            // A whole codepoint comes first; what follows it is the
+            // next call's problem.
+            match std::str::from_utf8(&head[..error.valid_up_to()])
+                .ok()
+                .and_then(|valid| valid.chars().next())
+            {
+                Some(c) => FirstChar::Char(c, c.len_utf8()),
+                None => FirstChar::Incomplete,
+            }
+        }
+        Err(error) => match error.error_len() {
+            // Ends mid-codepoint. With four bytes in hand that can no
+            // longer be true of a real codepoint, so it is corruption.
+            None if head.len() < 4 => FirstChar::Incomplete,
+            None => FirstChar::Invalid(head.len()),
+            Some(invalid) => FirstChar::Invalid(invalid),
+        },
+    }
+}
+
 pub(in crate::arena) fn read_char<R: Read>(reader: &mut R) -> io::Result<Option<char>> {
     let mut buf = [0u8; 4];
     let mut len = 0;
@@ -230,10 +286,12 @@ pub(in crate::arena) fn read_char<R: Read>(reader: &mut R) -> io::Result<Option<
 
         len += 1;
 
-        let (ch, size) = bstr::decode_utf8(&buf[..len]);
-
-        if size > 0 {
-            return Ok(Some(ch.unwrap_or(char::REPLACEMENT_CHARACTER)));
+        match first_char(&buf[..len]) {
+            FirstChar::Char(c, _) => return Ok(Some(c)),
+            // A prefix of a codepoint; four bytes is the longest one,
+            // so this cannot ask for a fifth.
+            FirstChar::Incomplete => continue,
+            FirstChar::Invalid(_) => return Ok(Some(char::REPLACEMENT_CHARACTER)),
         }
     }
 }
@@ -246,22 +304,20 @@ pub(in crate::arena) fn peek_char<R: Read>(
         let pos = cursor.position() as usize;
         let slice = &cursor.get_ref()[pos..];
 
-        match bstr::decode_utf8(slice) {
-            // return Option<char>, amount of bytes read.
-            (Some(c), _) => return Ok(Some(c)),
-            (None, 0) => {
-                // `amt == 0` means `slice` is empty or ends in an incomplete UTF-8 prefix.
-                // shift unread bytes to the start of the buffer if necessary.
+        match first_char(slice) {
+            FirstChar::Char(c, _) => return Ok(Some(c)),
+            FirstChar::Incomplete => {
+                // The buffered bytes stop part way through a codepoint,
+                // so another byte is needed before the character can be
+                // named. Shift the unread bytes to the start of the
+                // buffer first, so what follows measures the pending
+                // sequence and not everything read so far.
                 if pos > 0 {
                     let unread = slice.len();
 
                     cursor.get_mut().copy_within(pos.., 0);
                     cursor.get_mut().truncate(unread);
                     cursor.set_position(0);
-                }
-
-                if cursor.get_ref().len() >= std::mem::size_of::<char>() {
-                    return Ok(Some(char::REPLACEMENT_CHARACTER));
                 }
 
                 let mut byte = [0u8; 1];
@@ -277,8 +333,7 @@ pub(in crate::arena) fn peek_char<R: Read>(
 
                 cursor.get_mut().push(byte[0]);
             }
-            (None, amt) => {
-                debug_assert!(amt > 0);
+            FirstChar::Invalid(_) => {
                 return Ok(Some(char::REPLACEMENT_CHARACTER));
             }
         }
@@ -334,14 +389,16 @@ impl<R: Read> GraphemeRead for OptInBufReader<R> {
             let pos = cursor.position() as usize;
             let slice = &cursor.get_ref()[pos..];
 
-            let bytes_to_consume = if c == char::REPLACEMENT_CHARACTER {
-                let (_c_opt, amt) = bstr::decode_utf8(slice);
-                // if decode_utf8 produced amt 0 from an incomplete
-                // sequence at EOF, consume at least 1 byte so we
-                // still advance
-                amt.max(1)
-            } else {
-                c.len_utf8()
+            let bytes_to_consume = match first_char(slice) {
+                FirstChar::Char(decoded, width) => {
+                    debug_assert_eq!(decoded, c);
+                    width
+                }
+                // Step over what could not be decoded. At least one
+                // byte, so a corrupt stream still advances rather than
+                // returning the same replacement character forever.
+                FirstChar::Invalid(width) => width.max(1),
+                FirstChar::Incomplete => 1,
             };
 
             cursor.consume(bytes_to_consume);
@@ -658,5 +715,52 @@ mod tests {
         }
 
         assert!(lorem_ipsum_reader.read_grapheme().unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod utf8_read_tests {
+    use super::*;
+
+    fn chars_via_read_char(bytes: &[u8]) -> Vec<char> {
+        let mut reader = OptInBufReader::new(std::io::Cursor::new(bytes.to_vec()));
+        let mut out = vec![];
+        while let Ok(Some(c)) = GraphemeRead::read_char(&mut reader) {
+            out.push(c);
+        }
+        out
+    }
+
+    fn chars_via_peek_then_read(bytes: &[u8]) -> Vec<char> {
+        let mut reader = OptInBufReader::new(std::io::Cursor::new(bytes.to_vec()));
+        let mut out = vec![];
+        // peeking first instantiates the buffer, which is the path a
+        // stream takes once anything has peeked at it.
+        let _ = GraphemeRead::peek_char(&mut reader);
+        while let Ok(Some(c)) = GraphemeRead::read_char(&mut reader) {
+            out.push(c);
+        }
+        out
+    }
+
+    #[test]
+    fn multibyte_chars_survive_unbuffered_reads() {
+        let text = "aêb💥c";
+        assert_eq!(chars_via_read_char(text.as_bytes()), text.chars().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn multibyte_chars_survive_buffered_reads() {
+        let text = "aêb💥c";
+        assert_eq!(chars_via_peek_then_read(text.as_bytes()), text.chars().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn multibyte_chars_survive_a_long_run() {
+        // Past the point where the scratch buffer has accumulated more
+        // bytes than one codepoint, which is where a length test on the
+        // whole buffer rather than on the pending sequence goes wrong.
+        let text = format!("{}ê💥", "x".repeat(64));
+        assert_eq!(chars_via_peek_then_read(text.as_bytes()), text.chars().collect::<Vec<_>>());
     }
 }
