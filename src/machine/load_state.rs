@@ -34,7 +34,7 @@ pub(super) fn set_code_index<'a, LS: LoadState<'a>>(
                     RetractionRecord::ReplacedUserPredicate(key, replaced)
                 }
             }
-            CompilationTarget::Module(ref module_name) => {
+            CompilationTarget::Module(module_name) => {
                 if IndexPtrTag::Undefined == code_idx_ptr.tag() {
                     *code_idx_ptr = code_ptr;
                     RetractionRecord::AddedModulePredicate(*module_name, key)
@@ -98,7 +98,7 @@ pub(super) fn add_op_decl(
             CompilationTarget::User => {
                 retraction_info.push_record(RetractionRecord::ReplacedUserOp(*op_decl, op_desc));
             }
-            CompilationTarget::Module(ref module_name) => {
+            CompilationTarget::Module(module_name) => {
                 retraction_info.push_record(RetractionRecord::ReplacedModuleOp(
                     *module_name,
                     *op_decl,
@@ -110,7 +110,7 @@ pub(super) fn add_op_decl(
             CompilationTarget::User => {
                 retraction_info.push_record(RetractionRecord::AddedUserOp(*op_decl));
             }
-            CompilationTarget::Module(ref module_name) => {
+            CompilationTarget::Module(module_name) => {
                 retraction_info
                     .push_record(RetractionRecord::AddedModuleOp(*module_name, *op_decl));
             }
@@ -167,7 +167,7 @@ pub(super) fn import_module_exports<'a, LS: LoadState<'a>>(
                     ));
                 }
             }
-            ModuleExport::OpDecl(ref op_decl) => {
+            ModuleExport::OpDecl(op_decl) => {
                 add_op_decl(
                     &mut payload.retraction_info,
                     compilation_target,
@@ -221,7 +221,7 @@ fn import_module_exports_into_module<'a, LS: LoadState<'a>>(
                     ));
                 }
             }
-            ModuleExport::OpDecl(ref op_decl) => {
+            ModuleExport::OpDecl(op_decl) => {
                 add_op_decl_as_module_export::<LS>(payload, op_dir, wam_op_dir, op_decl);
             }
         }
@@ -276,7 +276,7 @@ fn import_qualified_module_exports<'a, LS: LoadState<'a>>(
                     ));
                 }
             }
-            ModuleExport::OpDecl(ref op_decl) => {
+            ModuleExport::OpDecl(op_decl) => {
                 add_op_decl(
                     &mut payload.retraction_info,
                     compilation_target,
@@ -336,7 +336,7 @@ fn import_qualified_module_exports_into_module<'a, LS: LoadState<'a>>(
                     ));
                 }
             }
-            ModuleExport::OpDecl(ref op_decl) => {
+            ModuleExport::OpDecl(op_decl) => {
                 add_op_decl_as_module_export::<LS>(payload, op_dir, wam_op_dir, op_decl);
             }
         }
@@ -350,7 +350,7 @@ impl<'a, LS: LoadState<'a>> Loader<'a, LS> {
         &mut self,
         compilation_target: CompilationTarget,
         key: PredicateKey,
-        clause_locs: &VecDeque<usize>,
+        clause_indices: &VecDeque<usize>,
     ) {
         let result_opt = self
             .wam_prelude
@@ -358,10 +358,11 @@ impl<'a, LS: LoadState<'a>> Loader<'a, LS> {
             .get_predicate_skeleton_mut(&compilation_target, &key)
             .map(|skeleton| {
                 (
-                    clause_locs
+                    clause_indices
                         .iter()
-                        .map(|clause_clause_loc| {
-                            skeleton.target_pos_of_clause_clause_loc(*clause_clause_loc)
+                        .cloned()
+                        .filter_map(|clause_loc| {
+                            skeleton.target_pos_of_clause_clause_loc(clause_loc)
                         })
                         .collect(),
                     skeleton.core.is_dynamic,
@@ -382,25 +383,66 @@ impl<'a, LS: LoadState<'a>> Loader<'a, LS> {
         &mut self,
         compilation_target: CompilationTarget,
         key: PredicateKey,
-        mut clause_target_poses: Vec<Option<usize>>,
+        mut clause_target_poses: Vec<usize>,
         is_dynamic: bool,
     ) {
         let old_compilation_target =
             mem::replace(&mut self.payload.compilation_target, compilation_target);
 
-        while let Some(target_pos_opt) = clause_target_poses.pop() {
-            match target_pos_opt {
-                Some(target_pos) if is_dynamic => {
-                    self.retract_dynamic_clause(key, target_pos);
+        // "None" clause target_pos's were removed
+        // earlier, e.g., by retract, without updating the
+        // local skeleton. they can be safely removed.
+
+        clause_target_poses.sort();
+
+        if is_dynamic {
+            let skeleton = self
+                .wam_prelude
+                .indices
+                .get_predicate_skeleton_mut(&compilation_target, &key)
+                .unwrap();
+            let code = &mut self.wam_prelude.code;
+            let global_clock = LS::machine_st(&mut self.payload).global_clock;
+
+            for target_pos in clause_target_poses.into_iter().rev() {
+                let clause_index = skeleton.clause_indices[target_pos];
+                retract_dynamic_clause(
+                    clause_index.clause_start,
+                    code,
+                    clause_index.index_loc,
+                    global_clock,
+                );
+            }
+        } else {
+            let skeleton = self
+                .wam_prelude
+                .indices
+                .get_predicate_skeleton_mut(&compilation_target, &key)
+                .unwrap();
+            let code = &mut self.wam_prelude.code;
+            let mut index_ptr_opt = None;
+
+            for target_pos in clause_target_poses.into_iter().rev() {
+                let result =
+                    retract_clause::<LS>(code, key, skeleton, &mut self.payload, target_pos);
+
+                if result.is_some() {
+                    index_ptr_opt = result;
                 }
-                Some(target_pos) => {
-                    self.retract_clause(key, target_pos);
-                }
-                None => {
-                    // Here because the clause was been removed
-                    // earlier, e.g., by retract, without updating the
-                    // local skeleton. In this case, do nothing.
-                }
+            }
+
+            if let Some(index_ptr) = index_ptr_opt {
+                let compilation_target = self.payload.compilation_target;
+                let code_idx_offset =
+                    self.get_or_insert_code_index(key, self.payload.compilation_target);
+
+                set_code_index::<LS>(
+                    &mut self.payload,
+                    &compilation_target,
+                    key,
+                    code_idx_offset,
+                    index_ptr,
+                );
             }
         }
 
@@ -410,9 +452,9 @@ impl<'a, LS: LoadState<'a>> Loader<'a, LS> {
     pub(super) fn retract_local_clause_clauses(
         &mut self,
         clause_clause_compilation_target: CompilationTarget,
-        clause_locs: &VecDeque<usize>,
+        clause_indices: &VecDeque<usize>,
     ) {
-        let key = (atom!("$clause"), 2);
+        let key = (atom!("$clause"), 6);
         let listing_src_file_name = self.listing_src_file_name();
 
         match self.wam_prelude.indices.get_local_predicate_skeleton_mut(
@@ -429,7 +471,7 @@ impl<'a, LS: LoadState<'a>> Loader<'a, LS> {
                         payload_compilation_target,
                         clause_clause_compilation_target,
                         key,
-                        std::mem::take(&mut skeleton.clause_clause_locs),
+                        std::mem::take(&mut skeleton.clause_indices),
                     ),
                 );
 
@@ -442,7 +484,7 @@ impl<'a, LS: LoadState<'a>> Loader<'a, LS> {
             }
         };
 
-        self.retract_local_clauses_impl(clause_clause_compilation_target, key, clause_locs);
+        self.retract_local_clauses_impl(clause_clause_compilation_target, key, clause_indices);
     }
 
     #[inline]
@@ -474,25 +516,24 @@ impl<'a, LS: LoadState<'a>> Loader<'a, LS> {
                 continue;
             }
 
-            if let Some(code_index) = removed_module.code_dir.get_mut(key) {
-                if let Some(global_skeleton) = self
+            if let Some(code_index) = removed_module.code_dir.get_mut(key)
+                && let Some(global_skeleton) = self
                     .wam_prelude
                     .indices
                     .get_predicate_skeleton(local_compilation_target, key)
-                {
-                    let old_index_ptr = code_index.replace(
-                        &mut LS::machine_st(&mut self.payload).arena.code_index_tbl,
-                        if global_skeleton.core.is_dynamic {
-                            IndexPtr::dynamic_undefined()
-                        } else {
-                            IndexPtr::undefined()
-                        },
-                    );
+            {
+                let old_index_ptr = code_index.replace(
+                    &mut LS::machine_st(&mut self.payload).arena.code_index_tbl,
+                    if global_skeleton.core.is_dynamic {
+                        IndexPtr::dynamic_undefined()
+                    } else {
+                        IndexPtr::undefined()
+                    },
+                );
 
-                    self.payload.retraction_info.push_record(
-                        RetractionRecord::ReplacedModulePredicate(module_name, *key, old_index_ptr),
-                    );
-                }
+                self.payload.retraction_info.push_record(
+                    RetractionRecord::ReplacedModulePredicate(module_name, *key, old_index_ptr),
+                );
             }
         }
 
@@ -545,7 +586,7 @@ impl<'a, LS: LoadState<'a>> Loader<'a, LS> {
         ) {
             for export in removed_module.module_decl.exports.iter() {
                 match export {
-                    ModuleExport::PredicateKey(ref key) => {
+                    ModuleExport::PredicateKey(key) => {
                         if let (Some(module_code_idx), Some(target_code_idx)) = (
                             removed_module.code_dir.get(key).cloned(),
                             code_dir.get_mut(key).cloned(),
@@ -630,7 +671,7 @@ impl<'a, LS: LoadState<'a>> Loader<'a, LS> {
         key: PredicateKey,
     ) -> CodeIndex {
         match self.wam_prelude.indices.modules.get_mut(&module_name) {
-            Some(ref mut module) => *module.code_dir.entry(key).or_insert_with(|| {
+            Some(module) => *module.code_dir.entry(key).or_insert_with(|| {
                 CodeIndex::new(
                     IndexPtr::undefined(),
                     &mut LS::machine_st(&mut self.payload).arena.code_index_tbl,
@@ -640,7 +681,7 @@ impl<'a, LS: LoadState<'a>> Loader<'a, LS> {
                 self.add_dynamically_generated_module(module_name);
 
                 match self.wam_prelude.indices.modules.get_mut(&module_name) {
-                    Some(ref mut module) => *module.code_dir.entry(key).or_insert_with(|| {
+                    Some(module) => *module.code_dir.entry(key).or_insert_with(|| {
                         CodeIndex::new(
                             IndexPtr::undefined(),
                             &mut LS::machine_st(&mut self.payload).arena.code_index_tbl,
@@ -682,12 +723,11 @@ impl<'a, LS: LoadState<'a>> Loader<'a, LS> {
         let code_index_tbl = &mut LS::machine_st(&mut self.payload).arena.code_index_tbl;
 
         if module_name == atom!("user") {
-            *self
-                .wam_prelude
-                .indices
-                .code_dir
-                .entry(key)
-                .or_insert_with(|| CodeIndex::new(IndexPtr::undefined(), code_index_tbl))
+            if let Some(ci) = self.wam_prelude.indices.code_dir.get(&key) {
+                *ci
+            } else {
+                CodeIndex::new(IndexPtr::undefined(), code_index_tbl)
+            }
         } else {
             self.get_or_insert_local_code_index(module_name, key)
         }
@@ -764,14 +804,12 @@ impl<'a, LS: LoadState<'a>> Loader<'a, LS> {
         let listing_src_file_name = self.listing_src_file_name();
         let payload_compilation_target = self.payload.compilation_target;
 
-        match payload_compilation_target {
+        match &payload_compilation_target {
             CompilationTarget::User => {
-                if let Some(filename) = listing_src_file_name {
-                    if let Some(ref mut module) =
-                        self.wam_prelude.indices.modules.get_mut(&filename)
-                    {
-                        op_decl.insert_into_op_dir(&mut module.op_dir);
-                    }
+                if let Some(filename) = listing_src_file_name
+                    && let Some(module) = self.wam_prelude.indices.modules.get_mut(&filename)
+                {
+                    op_decl.insert_into_op_dir(&mut module.op_dir);
                 }
 
                 add_op_decl(
@@ -781,9 +819,9 @@ impl<'a, LS: LoadState<'a>> Loader<'a, LS> {
                     op_decl,
                 );
             }
-            CompilationTarget::Module(ref module_name) => {
+            CompilationTarget::Module(module_name) => {
                 match self.wam_prelude.indices.modules.get_mut(module_name) {
-                    Some(ref mut module) => {
+                    Some(module) => {
                         add_op_decl_as_module_export::<LS>(
                             &mut self.payload,
                             &mut module.op_dir,
@@ -875,7 +913,7 @@ impl<'a, LS: LoadState<'a>> Loader<'a, LS> {
                 }
             }
             _ => match self.wam_prelude.indices.modules.get_mut(&module_name) {
-                Some(ref mut module) => match module.meta_predicates.insert(key, meta_specs) {
+                Some(module) => match module.meta_predicates.insert(key, meta_specs) {
                     Some(old_meta_specs) => {
                         self.payload.retraction_info.push_record(
                             RetractionRecord::ReplacedMetaPredicate(
@@ -905,6 +943,31 @@ impl<'a, LS: LoadState<'a>> Loader<'a, LS> {
                         .push_record(RetractionRecord::AddedMetaPredicate(module_name, key));
                 }
             },
+        }
+    }
+
+    pub(super) fn add_indexing_specs(
+        &mut self,
+        compilation_target: CompilationTarget,
+        name: Atom,
+        indexing_specs: Vec<IndexingSpec>,
+    ) {
+        let arity = indexing_specs.len();
+        let key = (name, arity);
+        let indexing_specs = std::rc::Rc::new(indexing_specs);
+
+        match &compilation_target {
+            CompilationTarget::User => {
+                self.wam_prelude
+                    .indices
+                    .indexing_specs
+                    .insert(key, indexing_specs);
+            }
+            CompilationTarget::Module(module_name) => {
+                if let Some(module) = self.wam_prelude.indices.modules.get_mut(module_name) {
+                    module.indexing_specs.insert(key, indexing_specs);
+                }
+            }
         }
     }
 
@@ -979,7 +1042,7 @@ impl<'a, LS: LoadState<'a>> Loader<'a, LS> {
                 self.retract_local_clauses_impl(
                     *compilation_target,
                     *key,
-                    &skeleton.clause_clause_locs,
+                    &skeleton.clause_indices,
                 );
 
                 let is_dynamic = self
@@ -997,7 +1060,7 @@ impl<'a, LS: LoadState<'a>> Loader<'a, LS> {
 
                     self.retract_local_clause_clauses(
                         clause_clause_compilation_target,
-                        &skeleton.clause_clause_locs,
+                        &skeleton.clause_indices,
                     );
                 }
             }
@@ -1050,7 +1113,7 @@ impl<'a, LS: LoadState<'a>> Loader<'a, LS> {
         );
 
         for export in &module.module_decl.exports {
-            if let ModuleExport::OpDecl(ref op_decl) = export {
+            if let ModuleExport::OpDecl(op_decl) = export {
                 add_op_decl_as_module_export::<LS>(
                     &mut self.payload,
                     &mut module.op_dir,
@@ -1084,14 +1147,14 @@ impl<'a, LS: LoadState<'a>> Loader<'a, LS> {
                         &mut self.wam_prelude.indices.meta_predicates,
                     )?;
                 }
-                CompilationTarget::Module(ref defining_module_name) => {
+                CompilationTarget::Module(defining_module_name) => {
                     match self
                         .wam_prelude
                         .indices
                         .modules
                         .get_mut(defining_module_name)
                     {
-                        Some(ref mut target_module) => {
+                        Some(target_module) => {
                             import_module_exports_into_module::<LS>(
                                 &mut self.payload,
                                 &payload_compilation_target,
@@ -1137,24 +1200,22 @@ impl<'a, LS: LoadState<'a>> Loader<'a, LS> {
                     &exports,
                     &mut self.wam_prelude,
                 ),
-                CompilationTarget::Module(ref defining_module_name) => {
+                CompilationTarget::Module(defining_module_name) => {
                     match self
                         .wam_prelude
                         .indices
                         .modules
                         .get_mut(defining_module_name)
                     {
-                        Some(ref mut target_module) => {
-                            import_qualified_module_exports_into_module::<LS>(
-                                &mut self.payload,
-                                &module,
-                                &exports,
-                                &mut target_module.code_dir,
-                                &mut target_module.op_dir,
-                                &mut target_module.meta_predicates,
-                                &mut self.wam_prelude.indices.op_dir,
-                            )
-                        }
+                        Some(target_module) => import_qualified_module_exports_into_module::<LS>(
+                            &mut self.payload,
+                            &module,
+                            &exports,
+                            &mut target_module.code_dir,
+                            &mut target_module.op_dir,
+                            &mut target_module.meta_predicates,
+                            &mut self.wam_prelude.indices.op_dir,
+                        ),
                         None => Err(SessionError::ModuleCannotImportSelf(module_name)),
                     }
                 }
@@ -1217,7 +1278,7 @@ impl<'a, LS: LoadState<'a>> Loader<'a, LS> {
         };
 
         let compilation_target = {
-            let term_stream = BootstrappingTermStream::from_char_reader(
+            let term_stream = BootstrappingTermStream::from_reader(
                 stream,
                 LS::machine_st(&mut self.payload),
                 listing_src,
@@ -1288,7 +1349,7 @@ impl<'a, LS: LoadState<'a>> Loader<'a, LS> {
         };
 
         let compilation_target = {
-            let term_stream = BootstrappingTermStream::from_char_reader(
+            let term_stream = BootstrappingTermStream::from_reader(
                 stream,
                 LS::machine_st(&mut self.payload),
                 listing_src,

@@ -1,6 +1,6 @@
-use crate::arena::*;
+use crate::arena::alloc::*;
 use crate::forms::*;
-use crate::heap_iter::{stackful_preorder_iter, NonListElider};
+use crate::heap_iter::{NonListElider, stackful_preorder_iter};
 use crate::machine::machine_state::*;
 use crate::machine::*;
 use crate::offset_table::*;
@@ -9,19 +9,14 @@ use crate::types::*;
 use std::ops::{Deref, DerefMut};
 
 use derive_more::*;
-use fxhash::FxBuildHasher;
-use indexmap::IndexSet;
 use num_order::NumOrd;
 
 impl MachineState {
     pub(crate) fn partial_string_to_pdl(&mut self, pstr_loc: usize, l: usize) {
-        let (c, succ_cell) = self.heap.last_str_char_and_tail(pstr_loc);
+        let (c, succ_cell) = self.heap.chars_and_tail_at(pstr_loc);
 
-        self.pdl.push(heap_loc_as_cell!(l + 1));
-        self.pdl.push(succ_cell);
-
-        self.pdl.push(heap_loc_as_cell!(l));
-        self.pdl.push(char_as_cell!(c));
+        self.pdl.push((succ_cell, heap_loc_as_cell!(l + 1)));
+        self.pdl.push((codepoint_as_cell!(c), heap_loc_as_cell!(l)));
     }
 }
 
@@ -37,8 +32,7 @@ pub(crate) trait Unifier: DerefMut<Target = MachineState> {
 
                 if n1 == n2 && a1 == a2 {
                     for idx in (0..a1).rev() {
-                        self.pdl.push(heap_loc_as_cell!(s2+1+idx));
-                        self.pdl.push(heap_loc_as_cell!(s1+1+idx));
+                        self.pdl.push((heap_loc_as_cell!(s1+1+idx), heap_loc_as_cell!(s2+1+idx)));
                     }
                 } else {
                     self.fail = true;
@@ -47,8 +41,7 @@ pub(crate) trait Unifier: DerefMut<Target = MachineState> {
             (HeapCellValueTag::Lis, l2) => {
                 if a1 == 2 && n1 == atom!(".") {
                     for idx in (0..2).rev() {
-                        self.pdl.push(heap_loc_as_cell!(l2+1+idx));
-                        self.pdl.push(heap_loc_as_cell!(s1+1+idx));
+                        self.pdl.push((heap_loc_as_cell!(s1+1+idx), heap_loc_as_cell!(l2+1+idx)));
                     }
                 } else {
                     self.fail = true;
@@ -76,8 +69,7 @@ pub(crate) trait Unifier: DerefMut<Target = MachineState> {
         read_heap_cell!(value,
             (HeapCellValueTag::Lis, l2) => {
                 for idx in (0..2).rev() {
-                    self.pdl.push(heap_loc_as_cell!(l2 + idx));
-                    self.pdl.push(heap_loc_as_cell!(l1 + idx));
+                    self.pdl.push((heap_loc_as_cell!(l1 + idx), heap_loc_as_cell!(l2 + idx)));
                 }
             }
             (HeapCellValueTag::Str, s2) => {
@@ -86,8 +78,7 @@ pub(crate) trait Unifier: DerefMut<Target = MachineState> {
 
                 if a2 == 2 && n2 == atom!(".") {
                     for idx in (0..2).rev() {
-                        self.pdl.push(heap_loc_as_cell!(s2+1+idx));
-                        self.pdl.push(heap_loc_as_cell!(l1+idx));
+                        self.pdl.push((heap_loc_as_cell!(l1+idx), heap_loc_as_cell!(s2+1+idx)));
                     }
                 } else {
                     self.fail = true;
@@ -136,8 +127,7 @@ pub(crate) trait Unifier: DerefMut<Target = MachineState> {
             (HeapCellValueTag::PStrLoc, other_pstr_loc) => {
                 match machine_st.heap.compare_pstr_segments(pstr_loc, other_pstr_loc) {
                     PStrSegmentCmpResult::Continue(v1, v2) => {
-                        machine_st.pdl.push(v1.offset_by(pstr_loc));
-                        machine_st.pdl.push(v2.offset_by(other_pstr_loc));
+                        machine_st.pdl.push((v2.offset_by(other_pstr_loc), v1.offset_by(pstr_loc)));
                     }
                     _ => {
                         machine_st.fail = true;
@@ -176,40 +166,6 @@ pub(crate) trait Unifier: DerefMut<Target = MachineState> {
             }
             (HeapCellValueTag::StackVar, s) => {
                 Self::bind(self, Ref::stack_cell(s), atom_as_cell!(atom));
-            }
-            _ => {
-                self.fail = true;
-            }
-        );
-    }
-
-    fn unify_char(&mut self, c: char, value: HeapCellValue) {
-        read_heap_cell!(value,
-            (HeapCellValueTag::Atom, (name, arity)) => {
-                if let Some(c2) = name.as_char() {
-                    self.fail = !(c == c2 && arity == 0);
-                } else {
-                    self.fail = true;
-                }
-            }
-            (HeapCellValueTag::Str, s) => {
-                let (name, arity) = cell_as_atom_cell!(self.heap[s])
-                    .get_name_and_arity();
-
-                if let Some(c2) = name.as_char() {
-                    self.fail = !(c == c2 && arity == 0);
-                } else {
-                    self.fail = true;
-                }
-            }
-            (HeapCellValueTag::AttrVar, h) => {
-                Self::bind(self, Ref::attr_var(h), char_as_cell!(c));
-            }
-            (HeapCellValueTag::Var, h) => {
-                Self::bind(self, Ref::heap_cell(h), char_as_cell!(c));
-            }
-            (HeapCellValueTag::StackVar, s) => {
-                Self::bind(self, Ref::stack_cell(s), char_as_cell!(c));
             }
             _ => {
                 self.fail = true;
@@ -307,33 +263,25 @@ pub(crate) trait Unifier: DerefMut<Target = MachineState> {
         );
     }
 
-    fn unify_constant(&mut self, ptr: UntypedArenaPtr, value: HeapCellValue) {
+    fn unify_constant(&mut self, cons_ptr: UntypedArenaPtr, value: HeapCellValue) {
         // Defensive guard against a Cons-tagged heap cell whose lower
         // 61-bit payload does not actually encode a valid arena
-        // pointer. Without this guard the next deref (the `ldr` that
-        // reads the ArenaHeader word) takes a SIGSEGV and kills the
-        // whole process.
+        // pointer. Without this guard the next deref -- get_tag()
+        // below, which reads the ArenaHeader word -- takes a SIGSEGV
+        // and kills the whole process.
         //
-        // A real arena pointer cannot land in the first 64 KiB of the
-        // virtual address space (that range is always either unmapped
-        // or owned by the dynamic loader on the platforms scryer
-        // supports), and it is always aligned to the ArenaHeader
-        // layout. Anything else came from a writer that stamped
-        // non-pointer bits into a Cons cell -- almost certainly a
-        // bug elsewhere, but we would rather convert it into a
-        // unification failure than tear the process down.
-        let raw = ptr.get_ptr() as usize;
-
         // Real arena pointers on 64-bit systems live in ASLR regions
         // (0x5555....., 0x7fff.....) -- always above 4 GiB. Anything
         // below 4 GiB is either an inlined-atom payload or a heap index
         // leaked into a Cons cell; treat it as a Var reference pointing
-        // to the raw index. This converts a SIGSEGV into a graceful
-        // Prolog-level outcome that catch/3 can handle.
+        // to the raw index. That converts a SIGSEGV into a graceful
+        // Prolog-level outcome catch/3 can handle.
         //
-        // In this codebase ConsPtr stores the pointer address directly
-        // (no NICHE_SHIFT), so get_ptr() returns the raw heap index
-        // unchanged for bogus Cons cells.
+        // ConsPtr stores the pointer address directly (no NICHE_SHIFT),
+        // so get_ptr() returns the raw heap index unchanged for bogus
+        // Cons cells.
+        let raw = cons_ptr.get_ptr() as usize;
+
         #[cfg(target_pointer_width = "64")]
         const PLAUSIBLE_MIN: usize = 0x1_0000_0000;
         #[cfg(not(target_pointer_width = "64"))]
@@ -342,8 +290,7 @@ pub(crate) trait Unifier: DerefMut<Target = MachineState> {
         if raw < PLAUSIBLE_MIN {
             let heap_index = raw;
             let recovered_var = heap_loc_as_cell!(heap_index);
-            self.pdl.push(value);
-            self.pdl.push(recovered_var);
+            self.pdl.push((recovered_var, value));
             return;
         }
 
@@ -353,60 +300,57 @@ pub(crate) trait Unifier: DerefMut<Target = MachineState> {
             return;
         }
 
-        if let Some(ptr2) = value.to_untyped_arena_ptr() {
-            if ptr.get_ptr() == ptr2.get_ptr() {
-                return;
-            }
+        if let Some(ptr2) = value.to_untyped_arena_ptr()
+            && cons_ptr.get_ptr() == ptr2.get_ptr()
+        {
+            return;
         }
 
-        match_untyped_arena_ptr!(ptr,
-             (ArenaHeaderTag::Integer, int_ptr) => {
-                 Self::unify_big_integer(self, int_ptr, value);
-             }
-             (ArenaHeaderTag::Rational, rat_ptr) => {
-                 Self::unify_big_rational(self, rat_ptr, value);
-             }
-             (ArenaHeaderTag::Stream, stream) => {
-                 read_heap_cell!(value,
-                     (HeapCellValueTag::AttrVar | HeapCellValueTag::Var | HeapCellValueTag::StackVar) => {
-                         Self::bind(self, value.as_var().unwrap(), untyped_arena_ptr_as_cell!(ptr));
-                     }
-                     (HeapCellValueTag::Atom, (name, arity)) => {
-                         if arity > 0 {
-                             self.fail = true;
-                         } else {
-                             let stream_options = stream.options();
-
-                             if let Some(alias) = stream_options.get_alias() {
-                                 self.fail = name != alias;
-                             } else {
-                                 self.fail = true;
-                             }
-                         }
-                     }
-                     _ => {
-                         self.fail = true;
-                     }
-                 );
-             }
-             _ => {
-                 if let Some(r) = value.as_var() {
-                     Self::bind(self, r, untyped_arena_ptr_as_cell!(ptr));
-                 } else {
-                     self.fail = true;
-                 }
-             }
-        );
+        match cons_ptr.get_tag() {
+            ArenaHeaderTag::Integer => {
+                let int_ptr = unsafe { cons_ptr.as_typed_ptr::<Integer>() };
+                Self::unify_big_integer(self, int_ptr, value);
+            }
+            ArenaHeaderTag::Rational => {
+                let rat_ptr = unsafe { cons_ptr.as_typed_ptr::<Rational>() };
+                Self::unify_big_rational(self, rat_ptr, value);
+            }
+            _ if let Some(stream) = Stream::from_tag(cons_ptr) => {
+                read_heap_cell!(value,
+                    (HeapCellValueTag::AttrVar | HeapCellValueTag::Var | HeapCellValueTag::StackVar) => {
+                        Self::bind(self, value.as_var().unwrap(), untyped_arena_ptr_as_cell!(cons_ptr));
+                    }
+                    (HeapCellValueTag::Atom, (name, arity)) => {
+                        if arity > 0 {
+                            self.fail = true;
+                        } else if let Some(alias) = stream.options.get_alias() {
+                            self.fail = name != alias;
+                        } else {
+                            self.fail = true;
+                        }
+                    }
+                    _ => {
+                        self.fail = true;
+                    }
+                );
+            }
+            _ => {
+                if let Some(r) = value.as_var() {
+                    Self::bind(self, r, untyped_arena_ptr_as_cell!(cons_ptr));
+                } else {
+                    self.fail = true;
+                }
+            }
+        }
     }
 
     fn unify_internal(&mut self) {
-        let mut tabu_list = IndexSet::with_hasher(FxBuildHasher::default());
+        debug_assert!(self.unify_tabu_list.is_empty());
 
-        while !(self.pdl.is_empty() || self.fail) {
-            let s1 = self.pdl.pop().unwrap();
+        while !self.fail
+            && let Some((s1, s2)) = self.pdl.pop()
+        {
             let s1 = (self.deref() as &MachineState).deref(s1);
-
-            let s2 = self.pdl.pop().unwrap();
             let s2 = (self.deref() as &MachineState).deref(s2);
 
             if s1 != s2 {
@@ -428,7 +372,7 @@ pub(crate) trait Unifier: DerefMut<Target = MachineState> {
                         Self::unify_atom(self, name, d2);
                     }
                     (HeapCellValueTag::Str, s1) => {
-                        if tabu_list.contains(&(d1, d2)) {
+                        if self.unify_tabu_list.contains(&(d1, d2)) {
                             continue;
                         }
 
@@ -436,11 +380,11 @@ pub(crate) trait Unifier: DerefMut<Target = MachineState> {
 
                         if !self.fail {
                             let d2 = self.store(d2);
-                            tabu_list.insert((d1, d2));
+                            self.unify_tabu_list.insert((d1, d2));
                         }
                     }
                     (HeapCellValueTag::Lis, l1) => {
-                        if d2.is_ref() && tabu_list.contains(&(d1, d2)) {
+                        if d2.is_ref() && self.unify_tabu_list.contains(&(d1, d2)) {
                             continue;
                         }
 
@@ -448,7 +392,7 @@ pub(crate) trait Unifier: DerefMut<Target = MachineState> {
 
                         if !self.fail {
                             let d2 = self.store(d2);
-                            tabu_list.insert((d1, d2));
+                            self.unify_tabu_list.insert((d1, d2));
                         }
                     }
                     (HeapCellValueTag::PStrLoc, l) => {
@@ -456,7 +400,7 @@ pub(crate) trait Unifier: DerefMut<Target = MachineState> {
                             (HeapCellValueTag::PStrLoc |
                              HeapCellValueTag::Lis |
                              HeapCellValueTag::Str) => {
-                                if tabu_list.contains(&(d1, d2)) {
+                                if self.unify_tabu_list.contains(&(d1, d2)) {
                                     continue;
                                 }
                             }
@@ -474,7 +418,7 @@ pub(crate) trait Unifier: DerefMut<Target = MachineState> {
 
                         if !self.fail && !d2.is_constant() {
                             let d2 = self.store(d2);
-                            tabu_list.insert((d1, d2));
+                            self.unify_tabu_list.insert((d1, d2));
                         }
                     }
                     (HeapCellValueTag::F64Offset, f1) => {
@@ -495,6 +439,8 @@ pub(crate) trait Unifier: DerefMut<Target = MachineState> {
                 );
             }
         }
+
+        self.unify_tabu_list.clear();
     }
 
     fn bind(&mut self, r: Ref, value: HeapCellValue);
@@ -521,11 +467,11 @@ fn bind_with_occurs_check<U: Unifier>(unifier: &mut U, r: Ref, value: HeapCellVa
         {
             let cell = unmark_cell_bits!(cell);
 
-            if let Some(inner_r) = cell.as_var() {
-                if r == inner_r {
-                    occurs_triggered = true;
-                    break;
-                }
+            if let Some(inner_r) = cell.as_var()
+                && r == inner_r
+            {
+                occurs_triggered = true;
+                break;
             }
         }
     }
@@ -546,7 +492,7 @@ pub(crate) struct DefaultUnifier<'a> {
 }
 
 impl<'a> From<&'a mut MachineState> for DefaultUnifier<'a> {
-    #[inline(always)]
+    #[inline]
     fn from(machine_st: &'a mut MachineState) -> Self {
         Self { machine_st }
     }
@@ -565,21 +511,21 @@ pub(crate) struct CompositeUnifierForOccursCheck<U> {
 impl<U: Unifier> Deref for CompositeUnifierForOccursCheck<U> {
     type Target = MachineState;
 
-    #[inline(always)]
+    #[inline]
     fn deref(&self) -> &Self::Target {
         self.unifier.deref()
     }
 }
 
 impl<U: Unifier> DerefMut for CompositeUnifierForOccursCheck<U> {
-    #[inline(always)]
+    #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.unifier.deref_mut()
     }
 }
 
 impl<U: Unifier> From<U> for CompositeUnifierForOccursCheck<U> {
-    #[inline(always)]
+    #[inline]
     fn from(unifier: U) -> Self {
         Self { unifier }
     }
@@ -598,21 +544,21 @@ pub(crate) struct CompositeUnifierForOccursCheckWithError<U: Unifier> {
 impl<U: Unifier> Deref for CompositeUnifierForOccursCheckWithError<U> {
     type Target = MachineState;
 
-    #[inline(always)]
+    #[inline]
     fn deref(&self) -> &Self::Target {
         self.unifier.deref()
     }
 }
 
 impl<U: Unifier> DerefMut for CompositeUnifierForOccursCheckWithError<U> {
-    #[inline(always)]
+    #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.unifier.deref_mut()
     }
 }
 
 impl<U: Unifier> From<U> for CompositeUnifierForOccursCheckWithError<U> {
-    #[inline(always)]
+    #[inline]
     fn from(unifier: U) -> Self {
         Self { unifier }
     }
@@ -681,10 +627,9 @@ mod tests {
         let payload = (base + 1) as u64;
         let bogus_cons = HeapCellValue::build_with(HeapCellValueTag::Cons, payload);
 
-        // PDL pops last-pushed first; push the var first so the bogus
-        // Cons cell is popped as s1 and exercises the `Cons` arm.
-        wam.pdl.push(heap_loc_as_cell!(var_loc));
-        wam.pdl.push(bogus_cons);
+        // The PDL holds the pending pairs; the bogus Cons cell goes in
+        // as s1 so it is the one that exercises the `Cons` arm.
+        wam.pdl.push((bogus_cons, heap_loc_as_cell!(var_loc)));
 
         let mut unifier = DefaultUnifier::from(&mut wam);
         unifier.unify_internal();

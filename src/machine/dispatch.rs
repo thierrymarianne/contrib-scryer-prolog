@@ -1,14 +1,14 @@
-use crate::arena::*;
+use std::sync::atomic;
+
+use crate::arena::alloc::*;
 use crate::atom_table::*;
-use crate::functor_macro::*;
+use crate::indexing_iter::IndexedClauseView;
 use crate::instructions::*;
 use crate::machine::arithmetic_ops::*;
 use crate::machine::machine_errors::*;
 use crate::machine::machine_state::*;
 use crate::machine::*;
 use crate::types::*;
-
-use fxhash::FxBuildHasher;
 
 macro_rules! step_or_fail {
     ($self:expr, $step_e:expr) => {
@@ -77,10 +77,8 @@ macro_rules! push_cell {
     }};
 }
 
-static INSTRUCTIONS_PER_INTERRUPT_POLL: usize = 256;
-
 impl MachineState {
-    #[inline(always)]
+    #[inline]
     fn compare(&mut self) -> CallResult {
         let stub_gen = || functor_stub(atom!("compare"), 3);
 
@@ -193,10 +191,21 @@ impl MachineState {
         Ok(())
     }
 
-    fn is(&mut self, r: RegType, at: ArithmeticTerm) -> CallResult {
-        let n1 = self.store(self.deref(self[r]));
+    #[inline]
+    fn pop_interms(&mut self, at_1: &ArithmeticTerm, at_2: &ArithmeticTerm) {
+        if at_1.is_interm() || at_2.is_interm() {
+            self.heap.truncate(self.s_offset);
+        }
+    }
 
-        match self.get_number(&at)? {
+    fn is(&mut self, at_1: ArithmeticTerm, at_2: ArithmeticTerm) -> CallResult {
+        let n1 = match at_1 {
+            ArithmeticTerm::Interm(t) => self.heap[self.s_offset + t],
+            ArithmeticTerm::Reg(r) => self.store(self.deref(self[r])),
+            ArithmeticTerm::Number(n) => HeapCellValue::from((n, &mut self.arena)),
+        };
+
+        match self.get_number(&at_2)? {
             Number::Fixnum(n) => self.unify_fixnum(n, n1),
             Number::Float(n) => {
                 let n = float_alloc!(n.into_inner(), self.arena);
@@ -206,128 +215,39 @@ impl MachineState {
             Number::Rational(n) => self.unify_rational(n, n1),
         }
 
+        self.pop_interms(&at_1, &at_2);
+
         Ok(())
     }
 
-    #[inline(always)]
-    pub(crate) fn select_switch_on_term_index(
-        &self,
-        addr: HeapCellValue,
-        v: IndexingCodePtr,
-        c: IndexingCodePtr,
-        l: IndexingCodePtr,
-        s: IndexingCodePtr,
-    ) -> IndexingCodePtr {
-        read_heap_cell!(addr,
-            (HeapCellValueTag::Var |
-             HeapCellValueTag::StackVar |
-             HeapCellValueTag::AttrVar) => {
-                v
-            }
-            (HeapCellValueTag::PStrLoc |
-             HeapCellValueTag::Lis) => {
-                l
-            }
-            (HeapCellValueTag::Fixnum |
-             HeapCellValueTag::CutPoint |
-             HeapCellValueTag::F64Offset) => {
-                c
-            }
-            (HeapCellValueTag::Atom, (_name, arity)) => {
-                debug_assert!(arity == 0);
-                c
-            }
-            (HeapCellValueTag::Str, st) => {
-                let (name, arity) = cell_as_atom_cell!(self.heap[st])
-                    .get_name_and_arity();
+    #[inline]
+    pub(crate) fn check_for_interrupt(&mut self, stub: impl FnOnce() -> MachineStub) -> CallResult {
+        if INTERRUPT.swap(false, atomic::Ordering::Relaxed) {
+            // We have extracted control over the Tokio runtime to the calling context for enabling library use case
+            // (see https://github.com/mthom/scryer-prolog/pull/1880)
+            // So we only have access to a runtime handle in here and can't shut it down.
+            // Since I'm not aware of the consequences of deactivating this new code which came in while PR 1880
+            // was not merged, I'm only deactivating it for now.
 
-                match (name, arity) {
-                    (atom!("."), 2) => l,
-                    (_, 0) => c,
-                    _ => s,
-                }
-            }
-            (HeapCellValueTag::Cons, ptr) => {
-                match ptr.get_tag() {
-                    ArenaHeaderTag::Rational | ArenaHeaderTag::Integer => {
-                        c
-                    }
-                    _ => {
-                        IndexingCodePtr::Fail
-                    }
-                }
-            }
-            _ => {
-                unreachable!();
-            }
-        )
-    }
+            //#[cfg(not(target_arch = "wasm32"))]
+            //let runtime = tokio::runtime::Runtime::new().unwrap();
+            //#[cfg(target_arch = "wasm32")]
+            //let runtime = tokio::runtime::Builder::new_current_thread()
+            //    .enable_all()
+            //    .build()
+            //    .unwrap();
 
-    #[inline(always)]
-    pub(crate) fn select_switch_on_structure_index(
-        &self,
-        addr: HeapCellValue,
-        hm: &IndexMap<(Atom, usize), IndexingCodePtr, FxBuildHasher>,
-    ) -> IndexingCodePtr {
-        read_heap_cell!(addr,
-            (HeapCellValueTag::Atom, (name, arity)) => {
-                match hm.get(&(name, arity)) {
-                    Some(offset) => *offset,
-                    None => IndexingCodePtr::Fail,
-                }
-            }
-            (HeapCellValueTag::Str, s) => {
-                let (name, arity) = cell_as_atom_cell!(self.heap[s])
-                    .get_name_and_arity();
+            //let old_runtime = tokio::runtime::Handle::current();
+            //old_runtime.shutdown_background();
 
-                match hm.get(&(name, arity)) {
-                    Some(offset) => *offset,
-                    None => IndexingCodePtr::Fail,
-                }
-            }
-            _ => {
-                IndexingCodePtr::Fail
-            }
-        )
-    }
-
-    fn check_for_interrupt(&mut self) {
-        let interrupted = INTERRUPT.load(std::sync::atomic::Ordering::Relaxed);
-
-        match INTERRUPT.compare_exchange(
-            interrupted,
-            false,
-            std::sync::atomic::Ordering::Relaxed,
-            std::sync::atomic::Ordering::Relaxed,
-        ) {
-            Ok(interruption) => {
-                if interruption {
-                    self.throw_interrupt_exception();
-                    self.backtrack();
-
-                    // We have extracted control over the Tokio runtime to the calling context for enabling library use case
-                    // (see https://github.com/mthom/scryer-prolog/pull/1880)
-                    // So we only have access to a runtime handle in here and can't shut it down.
-                    // Since I'm not aware of the consequences of deactivating this new code which came in while PR 1880
-                    // was not merged, I'm only deactivating it for now.
-
-                    //#[cfg(not(target_arch = "wasm32"))]
-                    //let runtime = tokio::runtime::Runtime::new().unwrap();
-                    //#[cfg(target_arch = "wasm32")]
-                    //let runtime = tokio::runtime::Builder::new_current_thread()
-                    //    .enable_all()
-                    //    .build()
-                    //    .unwrap();
-
-                    //let old_runtime = tokio::runtime::Handle::current();
-                    //old_runtime.shutdown_background();
-                }
-            }
-            Err(_) => unreachable!(),
+            let err = self.interrupt_error();
+            Err(self.error_form(err, stub()))
+        } else {
+            Ok(())
         }
     }
 
-    #[inline(always)]
+    #[inline]
     fn add_instr(&mut self, a1: &ArithmeticTerm, a2: &ArithmeticTerm, t: usize) {
         let stub_gen = || functor_stub(atom!("is"), 2);
 
@@ -339,11 +259,11 @@ impl MachineState {
             try_numeric_result!(add(n1, n2, &mut self.arena), stub_gen)
         );
 
-        self.registers[t] = HeapCellValue::from((value, &mut self.arena));
+        self.heap[self.s_offset + t] = HeapCellValue::from((value, &mut self.arena));
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn sub_instr(&mut self, a1: &ArithmeticTerm, a2: &ArithmeticTerm, t: usize) {
         let stub_gen = || functor_stub(atom!("is"), 2);
 
@@ -355,11 +275,11 @@ impl MachineState {
             try_numeric_result!(sub(n1, n2, &mut self.arena), stub_gen)
         );
 
-        self.registers[t] = HeapCellValue::from((value, &mut self.arena));
+        self.heap[self.s_offset + t] = HeapCellValue::from((value, &mut self.arena));
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn mul_instr(&mut self, a1: &ArithmeticTerm, a2: &ArithmeticTerm, t: usize) {
         let stub_gen = || functor_stub(atom!("is"), 2);
 
@@ -371,66 +291,66 @@ impl MachineState {
             try_numeric_result!(mul(n1, n2, &mut self.arena), stub_gen)
         );
 
-        self.registers[t] = HeapCellValue::from((value, &mut self.arena));
+        self.heap[self.s_offset + t] = HeapCellValue::from((value, &mut self.arena));
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn max_instr(&mut self, a1: &ArithmeticTerm, a2: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let n2 = try_or_throw!(self, self.get_number(a2), return);
 
         let value = try_or_throw_gen!(self, max(n1, n2));
 
-        self.registers[t] = HeapCellValue::from((value, &mut self.arena));
+        self.heap[self.s_offset + t] = HeapCellValue::from((value, &mut self.arena));
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn min_instr(&mut self, a1: &ArithmeticTerm, a2: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let n2 = try_or_throw!(self, self.get_number(a2), return);
 
         let value = try_or_throw_gen!(self, min(n1, n2));
 
-        self.registers[t] = HeapCellValue::from((value, &mut self.arena));
+        self.heap[self.s_offset + t] = HeapCellValue::from((value, &mut self.arena));
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn int_pow_instr(&mut self, a1: &ArithmeticTerm, a2: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let n2 = try_or_throw!(self, self.get_number(a2), return);
 
         let value = try_or_throw_gen!(self, int_pow(n1, n2, &mut self.arena));
 
-        self.registers[t] = HeapCellValue::from((value, &mut self.arena));
+        self.heap[self.s_offset + t] = HeapCellValue::from((value, &mut self.arena));
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn gcd_instr(&mut self, a1: &ArithmeticTerm, a2: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let n2 = try_or_throw!(self, self.get_number(a2), return);
 
         let value = try_or_throw_gen!(self, gcd(n1, n2, &mut self.arena));
 
-        self.registers[t] = HeapCellValue::from((value, &mut self.arena));
+        self.heap[self.s_offset + t] = HeapCellValue::from((value, &mut self.arena));
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn pow_instr(&mut self, a1: &ArithmeticTerm, a2: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let n2 = try_or_throw!(self, self.get_number(a2), return);
 
         let value = try_or_throw_gen!(self, pow(n1, n2, atom!("**")));
 
-        self.registers[t] = HeapCellValue::from((value, &mut self.arena));
+        self.heap[self.s_offset + t] = HeapCellValue::from((value, &mut self.arena));
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn rdiv_instr(&mut self, a1: &ArithmeticTerm, a2: &ArithmeticTerm, t: usize) {
         let stub_gen = || functor_stub(atom!("(rdiv)"), 2);
 
@@ -442,293 +362,293 @@ impl MachineState {
             &mut self.arena
         ));
 
-        self.registers[t] = HeapCellValue::from((value, &mut self.arena));
+        self.heap[self.s_offset + t] = HeapCellValue::from((value, &mut self.arena));
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn int_floor_div_instr(&mut self, a1: &ArithmeticTerm, a2: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let n2 = try_or_throw!(self, self.get_number(a2), return);
 
         let value = try_or_throw_gen!(self, int_floor_div(n1, n2, &mut self.arena));
 
-        self.registers[t] = HeapCellValue::from((value, &mut self.arena));
+        self.heap[self.s_offset + t] = HeapCellValue::from((value, &mut self.arena));
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn idiv_instr(&mut self, a1: &ArithmeticTerm, a2: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let n2 = try_or_throw!(self, self.get_number(a2), return);
 
         let value = try_or_throw_gen!(self, idiv(n1, n2, &mut self.arena));
 
-        self.registers[t] = HeapCellValue::from((value, &mut self.arena));
+        self.heap[self.s_offset + t] = HeapCellValue::from((value, &mut self.arena));
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn abs_instr(&mut self, a1: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
 
         let value = abs(n1, &mut self.arena);
-        self.registers[t] = HeapCellValue::from((value, &mut self.arena));
+        self.heap[self.s_offset + t] = HeapCellValue::from((value, &mut self.arena));
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn sign_instr(&mut self, a1: &ArithmeticTerm, t: usize) {
         let n = try_or_throw!(self, self.get_number(a1), return);
         let value = n.sign();
 
-        self.registers[t] = HeapCellValue::from((value, &mut self.arena));
+        self.heap[self.s_offset + t] = HeapCellValue::from((value, &mut self.arena));
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn neg_instr(&mut self, a1: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let value = neg(n1, &mut self.arena);
 
-        self.registers[t] = HeapCellValue::from((value, &mut self.arena));
+        self.heap[self.s_offset + t] = HeapCellValue::from((value, &mut self.arena));
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn bitwise_complement_instr(&mut self, a1: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let value = try_or_throw_gen!(self, bitwise_complement(n1, &mut self.arena));
 
-        self.registers[t] = HeapCellValue::from((value, &mut self.arena));
+        self.heap[self.s_offset + t] = HeapCellValue::from((value, &mut self.arena));
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn div_instr(&mut self, a1: &ArithmeticTerm, a2: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let n2 = try_or_throw!(self, self.get_number(a2), return);
         let value = try_or_throw_gen!(self, div(n1, n2));
 
-        self.registers[t] = HeapCellValue::from((value, &mut self.arena));
+        self.heap[self.s_offset + t] = HeapCellValue::from((value, &mut self.arena));
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn shr_instr(&mut self, a1: &ArithmeticTerm, a2: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let n2 = try_or_throw!(self, self.get_number(a2), return);
 
         let value = try_or_throw_gen!(self, shr(n1, n2, &mut self.arena));
 
-        self.registers[t] = HeapCellValue::from((value, &mut self.arena));
+        self.heap[self.s_offset + t] = HeapCellValue::from((value, &mut self.arena));
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn shl_instr(&mut self, a1: &ArithmeticTerm, a2: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let n2 = try_or_throw!(self, self.get_number(a2), return);
 
         let value = try_or_throw_gen!(self, shl(n1, n2, &mut self.arena));
 
-        self.registers[t] = HeapCellValue::from((value, &mut self.arena));
+        self.heap[self.s_offset + t] = HeapCellValue::from((value, &mut self.arena));
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn xor_instr(&mut self, a1: &ArithmeticTerm, a2: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let n2 = try_or_throw!(self, self.get_number(a2), return);
 
         let value = try_or_throw_gen!(self, xor(n1, n2, &mut self.arena));
 
-        self.registers[t] = HeapCellValue::from((value, &mut self.arena));
+        self.heap[self.s_offset + t] = HeapCellValue::from((value, &mut self.arena));
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn and_instr(&mut self, a1: &ArithmeticTerm, a2: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let n2 = try_or_throw!(self, self.get_number(a2), return);
 
         let value = try_or_throw_gen!(self, and(n1, n2, &mut self.arena));
 
-        self.registers[t] = HeapCellValue::from((value, &mut self.arena));
+        self.heap[self.s_offset + t] = HeapCellValue::from((value, &mut self.arena));
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn or_instr(&mut self, a1: &ArithmeticTerm, a2: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let n2 = try_or_throw!(self, self.get_number(a2), return);
 
         let value = try_or_throw_gen!(self, or(n1, n2, &mut self.arena));
 
-        self.registers[t] = HeapCellValue::from((value, &mut self.arena));
+        self.heap[self.s_offset + t] = HeapCellValue::from((value, &mut self.arena));
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn mod_instr(&mut self, a1: &ArithmeticTerm, a2: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let n2 = try_or_throw!(self, self.get_number(a2), return);
 
         let value = try_or_throw_gen!(self, modulus(n1, n2, &mut self.arena));
 
-        self.registers[t] = HeapCellValue::from((value, &mut self.arena));
+        self.heap[self.s_offset + t] = HeapCellValue::from((value, &mut self.arena));
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn rem_instr(&mut self, a1: &ArithmeticTerm, a2: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let n2 = try_or_throw!(self, self.get_number(a2), return);
 
         let value = try_or_throw_gen!(self, remainder(n1, n2, &mut self.arena));
 
-        self.registers[t] = HeapCellValue::from((value, &mut self.arena));
+        self.heap[self.s_offset + t] = HeapCellValue::from((value, &mut self.arena));
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn cos_instr(&mut self, a1: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let value = Number::Float(OrderedFloat(try_or_throw_gen!(self, cos(n1))));
 
-        self.registers[t] = HeapCellValue::from((value, &mut self.arena));
+        self.heap[self.s_offset + t] = HeapCellValue::from((value, &mut self.arena));
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn sin_instr(&mut self, a1: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let value = Number::Float(OrderedFloat(try_or_throw_gen!(self, sin(n1))));
 
-        self.registers[t] = HeapCellValue::from((value, &mut self.arena));
+        self.heap[self.s_offset + t] = HeapCellValue::from((value, &mut self.arena));
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn tan_instr(&mut self, a1: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let value = Number::Float(OrderedFloat(try_or_throw_gen!(self, tan(n1))));
 
-        self.registers[t] = HeapCellValue::from((value, &mut self.arena));
+        self.heap[self.s_offset + t] = HeapCellValue::from((value, &mut self.arena));
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn sqrt_instr(&mut self, a1: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let value = Number::Float(OrderedFloat(try_or_throw_gen!(self, sqrt(n1))));
 
-        self.registers[t] = HeapCellValue::from((value, &mut self.arena));
+        self.heap[self.s_offset + t] = HeapCellValue::from((value, &mut self.arena));
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn log_instr(&mut self, a1: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let value = Number::Float(OrderedFloat(try_or_throw_gen!(self, log(n1))));
 
-        self.registers[t] = HeapCellValue::from((value, &mut self.arena));
+        self.heap[self.s_offset + t] = HeapCellValue::from((value, &mut self.arena));
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn exp_instr(&mut self, a1: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let value = Number::Float(OrderedFloat(try_or_throw_gen!(self, exp(n1))));
 
-        self.registers[t] = HeapCellValue::from((value, &mut self.arena));
+        self.heap[self.s_offset + t] = HeapCellValue::from((value, &mut self.arena));
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn acos_instr(&mut self, a1: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let value = Number::Float(OrderedFloat(try_or_throw_gen!(self, acos(n1))));
 
-        self.registers[t] = HeapCellValue::from((value, &mut self.arena));
+        self.heap[self.s_offset + t] = HeapCellValue::from((value, &mut self.arena));
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn asin_instr(&mut self, a1: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let value = Number::Float(OrderedFloat(try_or_throw_gen!(self, asin(n1))));
 
-        self.registers[t] = HeapCellValue::from((value, &mut self.arena));
+        self.heap[self.s_offset + t] = HeapCellValue::from((value, &mut self.arena));
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn atan_instr(&mut self, a1: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let value = Number::Float(OrderedFloat(try_or_throw_gen!(self, atan(n1))));
 
-        self.registers[t] = HeapCellValue::from((value, &mut self.arena));
+        self.heap[self.s_offset + t] = HeapCellValue::from((value, &mut self.arena));
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn atan2_instr(&mut self, a1: &ArithmeticTerm, a2: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let n2 = try_or_throw!(self, self.get_number(a2), return);
 
         let value = Number::Float(OrderedFloat(try_or_throw_gen!(self, atan2(n1, n2))));
 
-        self.registers[t] = HeapCellValue::from((value, &mut self.arena));
+        self.heap[self.s_offset + t] = HeapCellValue::from((value, &mut self.arena));
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn float_instr(&mut self, a1: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let value = Number::Float(OrderedFloat(try_or_throw_gen!(self, float(n1))));
 
-        self.registers[t] = HeapCellValue::from((value, &mut self.arena));
+        self.heap[self.s_offset + t] = HeapCellValue::from((value, &mut self.arena));
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn truncate_instr(&mut self, a1: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
 
         let value = truncate(n1, &mut self.arena);
-        self.registers[t] = HeapCellValue::from((value, &mut self.arena));
+        self.heap[self.s_offset + t] = HeapCellValue::from((value, &mut self.arena));
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn round_instr(&mut self, a1: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
         let value = try_or_throw_gen!(self, round(n1, &mut self.arena));
 
-        self.registers[t] = HeapCellValue::from((value, &mut self.arena));
+        self.heap[self.s_offset + t] = HeapCellValue::from((value, &mut self.arena));
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn ceiling_instr(&mut self, a1: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
 
         let value = ceiling(n1, &mut self.arena);
-        self.registers[t] = HeapCellValue::from((value, &mut self.arena));
+        self.heap[self.s_offset + t] = HeapCellValue::from((value, &mut self.arena));
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn floor_instr(&mut self, a1: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
 
         let value = floor(n1, &mut self.arena);
-        self.registers[t] = HeapCellValue::from((value, &mut self.arena));
+        self.heap[self.s_offset + t] = HeapCellValue::from((value, &mut self.arena));
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn float_fractional_part_instr(&mut self, a1: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
 
@@ -737,11 +657,11 @@ impl MachineState {
             float_fractional_part(n1)
         )));
 
-        self.registers[t] = HeapCellValue::from((value, &mut self.arena));
+        self.heap[self.s_offset + t] = HeapCellValue::from((value, &mut self.arena));
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn float_integer_part_instr(&mut self, a1: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
 
@@ -750,18 +670,18 @@ impl MachineState {
             float_integer_part(n1)
         )));
 
-        self.registers[t] = HeapCellValue::from((value, &mut self.arena));
+        self.heap[self.s_offset + t] = HeapCellValue::from((value, &mut self.arena));
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn plus_instr(&mut self, a1: &ArithmeticTerm, t: usize) {
         let n1 = try_or_throw!(self, self.get_number(a1), return);
-        self.registers[t] = HeapCellValue::from((n1, &mut self.arena));
+        self.heap[self.s_offset + t] = HeapCellValue::from((n1, &mut self.arena));
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn get_level_instr(&mut self, r: RegType) {
         let b0 = self.b0;
         self[r] = fixnum_as_cell!(
@@ -771,7 +691,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn get_prev_level_instr(&mut self, r: RegType) {
         let prev_b = self.stack.index_or_frame(self.b).prelude.b;
 
@@ -782,7 +702,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn get_cut_point_instr(&mut self, r: RegType) {
         self[r] = fixnum_as_cell!(
             /* FIXME this is not safe */
@@ -791,13 +711,13 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn get_constant_instr(&mut self, c: HeapCellValue, r: RegType) {
         unify!(self, self[r], c);
         step_or_fail!(self, self.p += 1);
     }
 
-    #[inline(always)]
+    #[inline]
     fn get_list_instr(&mut self, r: RegType) {
         let deref_v = self.deref(self[r]);
         let store_v = self.store(deref_v);
@@ -841,7 +761,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn get_partial_string_instr(&mut self, string: &str, r: RegType) {
         self.heap[0] = self[r];
 
@@ -854,7 +774,7 @@ impl MachineState {
             if let Some(r) = cell.as_var() {
                 let target_cell = backtrack_on_resource_error!(
                     self,
-                    self.heap.allocate_pstr(string_cursor),
+                    self.heap.allocate_pstr(string_cursor.as_bytes()),
                     return
                 );
 
@@ -916,7 +836,7 @@ impl MachineState {
                             break;
                         }
                     } else if let Some(r) = cell.as_var() {
-                        self.bind(r, char_as_cell!(c));
+                        self.bind(r, codepoint_as_cell!(c));
                     } else {
                         self.fail = true;
                     }
@@ -943,7 +863,7 @@ impl MachineState {
                             break;
                         }
                     } else if let Some(r) = cell.as_var() {
-                        self.bind(r, char_as_cell!(c));
+                        self.bind(r, codepoint_as_cell!(c));
                     } else {
                         self.fail = true;
                         break;
@@ -962,7 +882,7 @@ impl MachineState {
                     if h == v {
                         let target_cell = backtrack_on_resource_error!(
                             self,
-                            self.heap.allocate_pstr(string_cursor),
+                            self.heap.allocate_pstr(string_cursor.as_bytes()),
                             return
                         );
 
@@ -987,7 +907,7 @@ impl MachineState {
         step_or_fail!(self, self.p += 1);
     }
 
-    #[inline(always)]
+    #[inline]
     fn get_structure_instr(&mut self, name: Atom, arity: usize, r: RegType) {
         let deref_v = self.deref(self[r]);
         let store_v = self.store(deref_v);
@@ -1028,13 +948,13 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn get_variable_instr(&mut self, norm: RegType, arg: usize) {
         self[norm] = self.registers[arg];
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn get_value_instr(&mut self, norm: RegType, arg: usize) {
         let norm_addr = self[norm];
         let reg_addr = self.registers[arg];
@@ -1049,7 +969,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn unify_constant_instr(&mut self, v: HeapCellValue) {
         match self.mode {
             MachineMode::Read => {
@@ -1071,7 +991,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn unify_local_value_instr(&mut self, r: RegType) {
         match self.mode {
             MachineMode::Read => {
@@ -1099,7 +1019,7 @@ impl MachineState {
                     }
                     _ => {
                         push_cell!(self, heap_loc_as_cell!(h), return);
-                        (self.bind_fn)(self, Ref::heap_cell(h), value);
+                        self.occurs_check.bind(self, Ref::heap_cell(h), value);
                     }
                 );
             }
@@ -1108,7 +1028,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn unify_variable_instr(&mut self, r: RegType) {
         match self.mode {
             MachineMode::Read => {
@@ -1126,7 +1046,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn unify_value_instr(&mut self, r: RegType) {
         match self.mode {
             MachineMode::Read => {
@@ -1147,7 +1067,7 @@ impl MachineState {
                 push_cell!(self, heap_loc_as_cell!(h), return);
 
                 let addr = self.store(self[r]);
-                (self.bind_fn)(self, Ref::heap_cell(h), addr);
+                self.occurs_check.bind(self, Ref::heap_cell(h), addr);
 
                 // the former code of this match arm was:
 
@@ -1164,19 +1084,19 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn unify_void_instr(&mut self, n: usize) {
         match self.mode {
             MachineMode::Read => match &self.s {
                 HeapPtr::HeapCell(_) => self.s_offset += n,
                 &HeapPtr::PStr(pstr_loc) => {
                     debug_assert!(n <= 2);
-                    let mut char_iter = self.heap.char_iter(pstr_loc);
+                    let mut c_iter = self.heap.char_iter(pstr_loc);
 
                     // this only matters in the case that n == 1, but the case
                     // analysis isn't worth doing since the effect is benign if n ==
                     // 2
-                    self.s_offset += char_iter.next().unwrap().len_utf8();
+                    self.s_offset += c_iter.next().unwrap().len_utf8();
                 }
             },
             MachineMode::Write => {
@@ -1191,25 +1111,26 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn put_constant_instr(&mut self, cell: HeapCellValue, r: RegType) {
         self[r] = cell;
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn put_list_instr(&mut self, r: RegType) {
         self[r] = list_loc_as_cell!(self.heap.cell_len());
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn put_partial_string_instr(&mut self, string: &str, r: RegType) {
-        self[r] = backtrack_on_resource_error!(self, self.heap.allocate_pstr(string), return);
+        self[r] =
+            backtrack_on_resource_error!(self, self.heap.allocate_pstr(string.as_bytes()), return);
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn put_structure_instr(&mut self, name: Atom, arity: usize, r: RegType) {
         let h = self.heap.cell_len();
 
@@ -1219,7 +1140,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn put_unsafe_value_instr(&mut self, perm_slot: usize, arg: usize) {
         let s = stack_loc!(AndFrame, self.e, perm_slot);
         let addr = self.store(self.deref(stack_loc_as_cell!(s)));
@@ -1230,20 +1151,20 @@ impl MachineState {
             let h = self.heap.cell_len();
             push_cell!(self, heap_loc_as_cell!(h), return);
 
-            (self.bind_fn)(self, Ref::heap_cell(h), addr);
+            self.occurs_check.bind(self, Ref::heap_cell(h), addr);
             self.registers[arg] = heap_loc_as_cell!(h);
         }
 
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn put_value_instr(&mut self, norm: RegType, arg: usize) {
         self.registers[arg] = self[norm];
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn put_variable_instr(&mut self, norm: RegType, arg: usize) {
         match norm {
             RegType::Perm(n) => {
@@ -1262,13 +1183,13 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn set_constant_instr(&mut self, c: HeapCellValue) {
         push_cell!(self, c, return);
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn set_local_value_instr(&mut self, r: RegType) {
         let addr = self.deref(self[r]);
         let stored_v = self.store(addr);
@@ -1276,7 +1197,7 @@ impl MachineState {
         if stored_v.is_stack_var() {
             let h = self.heap.cell_len();
             push_cell!(self, heap_loc_as_cell!(h), return);
-            (self.bind_fn)(self, Ref::heap_cell(h), stored_v);
+            self.occurs_check.bind(self, Ref::heap_cell(h), stored_v);
         } else {
             push_cell!(self, stored_v, return);
         }
@@ -1284,7 +1205,7 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn set_variable_instr(&mut self, r: RegType) {
         let h = self.heap.cell_len();
 
@@ -1294,14 +1215,14 @@ impl MachineState {
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn set_value_instr(&mut self, r: RegType) {
         let heap_val = self.store(self[r]);
         push_cell!(self, heap_val, return);
         self.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn set_void_instr(&mut self, n: usize) {
         let h = self.heap.cell_len();
 
@@ -1314,11 +1235,36 @@ impl MachineState {
 }
 
 impl Machine {
+    // restore the clock of the dynamic call that pushed the current
+    // choice point. it must be restored before searching for the next
+    // living clause, since intervening dynamic calls overwrite
+    // self.machine_st.cc.
+    #[inline]
+    fn restore_dynamic_clock(&mut self) {
+        let b = self.machine_st.b;
+        let n = self.machine_st.stack.index_or_frame(b).prelude.num_cells;
+
+        self.machine_st.cc = unsafe {
+            self.machine_st.stack[stack_loc!(OrFrame, b, n - 1)].to_fixnum_or_cut_point_unchecked()
+        }
+        .get_num() as usize;
+    }
+
+    // when a dynamic choice point is re-entered and no living clause
+    // remains, the choice point must be removed before backtracking,
+    // or backtracking re-enters it forever.
+    #[inline]
+    fn discard_dynamic_choice_point(&mut self) {
+        let b = self.machine_st.b;
+        self.machine_st.b = self.machine_st.stack.index_or_frame(b).prelude.b;
+        self.machine_st.stack.truncate(b);
+    }
+
     pub(super) fn find_living_dynamic_else(&self, mut p: usize) -> Option<(usize, usize)> {
         loop {
             match self.code[p] {
                 Instruction::DynamicElse(birth, death, NextOrFail::Next(i)) => {
-                    if birth < self.machine_st.cc && Death::Finite(self.machine_st.cc) <= death {
+                    if self.machine_st.is_living_dynamic_clause(birth, death) {
                         return Some((p, i));
                     } else if i > 0 {
                         p += i;
@@ -1327,14 +1273,14 @@ impl Machine {
                     }
                 }
                 Instruction::DynamicElse(birth, death, NextOrFail::Fail(_)) => {
-                    if birth < self.machine_st.cc && Death::Finite(self.machine_st.cc) <= death {
+                    if self.machine_st.is_living_dynamic_clause(birth, death) {
                         return Some((p, 0));
                     } else {
                         return None;
                     }
                 }
                 Instruction::DynamicInternalElse(birth, death, NextOrFail::Next(i)) => {
-                    if birth < self.machine_st.cc && Death::Finite(self.machine_st.cc) <= death {
+                    if self.machine_st.is_living_dynamic_clause(birth, death) {
                         return Some((p, i));
                     } else if i > 0 {
                         p += i;
@@ -1343,7 +1289,7 @@ impl Machine {
                     }
                 }
                 Instruction::DynamicInternalElse(birth, death, NextOrFail::Fail(_)) => {
-                    if birth < self.machine_st.cc && Death::Finite(self.machine_st.cc) <= death {
+                    if self.machine_st.is_living_dynamic_clause(birth, death) {
                         return Some((p, 0));
                     } else {
                         return None;
@@ -1367,182 +1313,42 @@ impl Machine {
         let p = self.machine_st.p;
 
         let indexed_choice_instrs = match &self.code[p] {
-            Instruction::IndexingCode(ref indexing_code) => match &indexing_code[oi as usize] {
-                IndexingLine::DynamicIndexedChoice(ref indexed_choice_instrs) => {
-                    indexed_choice_instrs
-                }
+            Instruction::IndexingCode {
+                code: indexing_code,
+                ..
+            } => match &indexing_code[oi as usize] {
+                IndexingLine::DynamicIndexedChoice(indexed_choice_instrs) => indexed_choice_instrs,
                 _ => unreachable!(),
             },
             _ => unreachable!(),
         };
 
         loop {
-            match &indexed_choice_instrs.get(ii as usize) {
-                Some(&offset) => match &self.code[p + offset - 1] {
-                    &Instruction::DynamicInternalElse(birth, death, next_or_fail) => {
-                        if birth < self.machine_st.cc && Death::Finite(self.machine_st.cc) <= death
-                        {
-                            return Some((offset, oi, ii, next_or_fail.is_next()));
-                        } else {
-                            ii += 1;
-                        }
-                    }
-                    _ => unreachable!(),
-                },
-                None => return None,
-            }
-        }
-    }
-
-    #[inline(always)]
-    fn execute_switch_on_term(&mut self) {
-        #[inline(always)]
-        fn dynamic_external_of_clause_is_valid(machine: &mut Machine, p: usize) -> bool {
-            if let Instruction::DynamicInternalElse(..) = machine.code[p] {
-                machine.machine_st.dynamic_mode = FirstOrNext::First;
-                return true;
-            }
-
-            if let Instruction::DynamicInternalElse(birth, death, _) = machine.code[p - 1] {
-                return birth < machine.machine_st.cc
-                    && Death::Finite(machine.machine_st.cc) <= death;
-            }
-
-            true
-        }
-
-        let indexing_lines = self.code[self.machine_st.p].to_indexing_line_mut().unwrap();
-
-        let mut index = 0;
-        let addr = match &indexing_lines[0] {
-            &IndexingLine::Indexing(IndexingInstruction::SwitchOnTerm(arg, ..)) => self
-                .machine_st
-                .store(self.machine_st.deref(self.machine_st.registers[arg])),
-            _ => {
-                unreachable!()
-            }
-        };
-
-        loop {
-            match &indexing_lines[index] {
-                &IndexingLine::Indexing(IndexingInstruction::SwitchOnTerm(_, v, c, l, s)) => {
-                    let offset = self
-                        .machine_st
-                        .select_switch_on_term_index(addr, v, c, l, s);
-
-                    match offset {
-                        IndexingCodePtr::Fail => {
-                            self.machine_st.fail = true;
-                            break;
-                        }
-                        IndexingCodePtr::DynamicExternal(o) => {
-                            // either points directly to a
-                            // DynamicInternalElse, or just ahead of
-                            // one. Or neither!
-                            let p = self.machine_st.p;
-
-                            if !dynamic_external_of_clause_is_valid(self, p + o) {
-                                self.machine_st.fail = true;
-                            } else {
-                                self.machine_st.p += o;
-                            }
-
-                            break;
-                        }
-                        IndexingCodePtr::External(o) => {
-                            self.machine_st.p += o;
-                            break;
-                        }
-                        IndexingCodePtr::Internal(o) => {
-                            index += o;
-                        }
+            let offset = indexed_choice_instrs
+                .offsets
+                .get(ii as usize)
+                .map(Appended::offset)?;
+            match &self.code[p + offset - 1] {
+                &Instruction::DynamicInternalElse(birth, death, next_or_fail) => {
+                    if self.machine_st.is_living_dynamic_clause(birth, death) {
+                        return Some((offset, oi, ii, next_or_fail.is_next()));
+                    } else {
+                        ii += 1;
                     }
                 }
-                IndexingLine::Indexing(IndexingInstruction::SwitchOnConstant(hm)) => {
-                    // let lit = self.machine_st.constant_to_literal(addr);
-
-                    let offset = match hm.get(&addr) {
-                        Some(offset) => *offset,
-                        _ => IndexingCodePtr::Fail,
-                    };
-
-                    match offset {
-                        IndexingCodePtr::Fail => {
-                            self.machine_st.fail = true;
-                            break;
-                        }
-                        IndexingCodePtr::DynamicExternal(o) => {
-                            // either points directly to a
-                            // DynamicInternalElse, or just ahead of
-                            // one. Or neither!
-                            let p = self.machine_st.p;
-
-                            if !dynamic_external_of_clause_is_valid(self, p + o) {
-                                self.machine_st.fail = true;
-                            } else {
-                                self.machine_st.p += o;
-                            }
-
-                            break;
-                        }
-                        IndexingCodePtr::External(o) => {
-                            self.machine_st.p += o;
-                            break;
-                        }
-                        IndexingCodePtr::Internal(o) => {
-                            index += o;
-                        }
-                    }
-                }
-                IndexingLine::Indexing(IndexingInstruction::SwitchOnStructure(hm)) => {
-                    let offset = self.machine_st.select_switch_on_structure_index(addr, hm);
-
-                    match offset {
-                        IndexingCodePtr::Fail => {
-                            self.machine_st.fail = true;
-                            break;
-                        }
-                        IndexingCodePtr::DynamicExternal(o) => {
-                            let p = self.machine_st.p;
-
-                            if !dynamic_external_of_clause_is_valid(self, p + o) {
-                                self.machine_st.fail = true;
-                            } else {
-                                self.machine_st.p += o;
-                            }
-
-                            break;
-                        }
-                        IndexingCodePtr::External(o) => {
-                            self.machine_st.p += o;
-                            break;
-                        }
-                        IndexingCodePtr::Internal(o) => {
-                            index += o;
-                        }
-                    }
-                }
-                &IndexingLine::IndexedChoice(_) => {
-                    self.machine_st.oip = index as u32;
-                    self.machine_st.iip = 0;
-
-                    break;
-                }
-                &IndexingLine::DynamicIndexedChoice(_) => {
-                    self.machine_st.dynamic_mode = FirstOrNext::First;
-
-                    self.machine_st.oip = index as u32;
-                    self.machine_st.iip = 0;
-
-                    break;
-                }
+                _ => unreachable!(),
             }
         }
     }
 
     fn verify_attr_dispatch_loop(&mut self) -> Option<std::process::ExitCode> {
+        let mut interrupt_counter = std::num::Wrapping(0u8);
         'outer: loop {
-            for _ in 0..INSTRUCTIONS_PER_INTERRUPT_POLL {
+            loop {
+                interrupt_counter += 1;
+                if interrupt_counter.0 == 0 {
+                    break;
+                }
                 match self.code[self.machine_st.p] {
                     Instruction::BreakFromDispatchLoop => {
                         break 'outer;
@@ -1604,20 +1410,37 @@ impl Machine {
                 }
             }
 
-            self.machine_st.check_for_interrupt();
+            if let Err(err) = self
+                .machine_st
+                .check_for_interrupt(|| functor_stub(atom!("repl"), 0))
+            {
+                self.machine_st.throw_exception(err);
+                self.machine_st.backtrack();
+            }
         }
 
         Some(std::process::ExitCode::SUCCESS)
     }
 
     pub(super) fn dispatch_loop(&mut self) -> std::process::ExitCode {
+        let mut interrupt_counter = std::num::Wrapping(0u8);
         'outer: loop {
-            for _ in 0..INSTRUCTIONS_PER_INTERRUPT_POLL {
-                match &self.code[self.machine_st.p] {
-                    &Instruction::BreakFromDispatchLoop => {
+            loop {
+                interrupt_counter += 1;
+                if interrupt_counter.0 == 0 {
+                    break;
+                }
+
+                let Some(inst) = self.code.get(self.machine_st.p) else {
+                    // a separate function marked #[cold] to make the compiler/branch-predictor prefer the happy path
+                    handle_code_index_oob(self.code.len(), self.machine_st.p);
+                };
+
+                match inst {
+                    Instruction::BreakFromDispatchLoop => {
                         break 'outer;
                     }
-                    &Instruction::RunVerifyAttr => {
+                    Instruction::RunVerifyAttr => {
                         self.machine_st.p = self.machine_st.attr_var_init.p;
 
                         if self.code[self.machine_st.p].is_execute() {
@@ -1639,7 +1462,7 @@ impl Machine {
                                 | Instruction::DefaultTrustMe(_)
                                 | Instruction::DynamicElse(..)
                                 | Instruction::DynamicInternalElse(..)
-                                | Instruction::IndexingCode(_)
+                                | Instruction::IndexingCode { .. }
                         ) {
                             continue;
                         }
@@ -1647,6 +1470,22 @@ impl Machine {
                         self.machine_st.attr_var_init.cp = self.machine_st.p;
                         let (_, arity) = self.code[self.machine_st.p].to_name_and_arity();
                         self.run_verify_attr_interrupt(arity);
+                    }
+                    &Instruction::AllocateOnHeap(num_cells) => {
+                        let old_len = self.machine_st.heap.cell_len();
+                        self.machine_st.s_offset = old_len;
+
+                        let mut writer = backtrack_on_resource_error!(
+                            self.machine_st,
+                            self.machine_st.heap.reserve(num_cells),
+                            continue
+                        );
+
+                        unsafe {
+                            writer.set_len(old_len + num_cells);
+                        }
+
+                        self.machine_st.p += 1;
                     }
                     &Instruction::Add(ref a1, ref a2, t) => self.machine_st.add_instr(a1, a2, t),
                     &Instruction::Sub(ref a1, ref a2, t) => self.machine_st.sub_instr(a1, a2, t),
@@ -1704,7 +1543,7 @@ impl Machine {
                     &Instruction::GetLevel(r) => self.machine_st.get_level_instr(r),
                     &Instruction::GetPrevLevel(r) => self.machine_st.get_prev_level_instr(r),
                     &Instruction::GetCutPoint(r) => self.machine_st.get_cut_point_instr(r),
-                    &Instruction::Deallocate => self.machine_st.deallocate(),
+                    Instruction::Deallocate => self.machine_st.deallocate(),
                     &Instruction::GetConstant(_, c, reg) => {
                         self.machine_st.get_constant_instr(c, reg)
                     }
@@ -1748,9 +1587,14 @@ impl Machine {
                     &Instruction::SetVariable(reg) => self.machine_st.set_variable_instr(reg),
                     &Instruction::SetValue(reg) => self.machine_st.set_value_instr(reg),
                     &Instruction::SetVoid(n) => self.machine_st.set_void_instr(n),
-                    &Instruction::DynamicElse(..) => {
-                        if let FirstOrNext::First = self.machine_st.dynamic_mode {
-                            self.machine_st.cc = self.machine_st.global_clock;
+                    Instruction::DynamicElse(..) => {
+                        match self.machine_st.dynamic_mode {
+                            FirstOrNext::First => {
+                                self.machine_st.cc = self.machine_st.global_clock;
+                            }
+                            FirstOrNext::Next => {
+                                self.restore_dynamic_clock();
+                            }
                         }
 
                         let p = self.machine_st.p;
@@ -1793,21 +1637,6 @@ impl Machine {
                                         }
                                     }
                                     FirstOrNext::Next => {
-                                        let n = self
-                                            .machine_st
-                                            .stack
-                                            .index_or_frame(self.machine_st.b)
-                                            .prelude
-                                            .num_cells;
-
-                                        self.machine_st.cc = unsafe {
-                                            self.machine_st.stack
-                                                [stack_loc!(OrFrame, self.machine_st.b, n - 1)]
-                                            .to_fixnum_or_cut_point_unchecked()
-                                        }
-                                        .get_num()
-                                            as usize;
-
                                         if next_i > 0 {
                                             match self.find_living_dynamic_else(p + next_i) {
                                                 Some(_) => {
@@ -1826,6 +1655,10 @@ impl Machine {
                                 }
                             }
                             None => {
+                                if let FirstOrNext::Next = self.machine_st.dynamic_mode {
+                                    self.discard_dynamic_choice_point();
+                                }
+
                                 self.machine_st.fail = true;
                             }
                         }
@@ -1836,7 +1669,11 @@ impl Machine {
                             self.machine_st.backtrack();
                         }
                     }
-                    &Instruction::DynamicInternalElse(..) => {
+                    Instruction::DynamicInternalElse(..) => {
+                        if let FirstOrNext::Next = self.machine_st.dynamic_mode {
+                            self.restore_dynamic_clock();
+                        }
+
                         let p = self.machine_st.p;
 
                         match self.find_living_dynamic_else(p) {
@@ -1876,21 +1713,6 @@ impl Machine {
                                         }
                                     }
                                     FirstOrNext::Next => {
-                                        let n = self
-                                            .machine_st
-                                            .stack
-                                            .index_or_frame(self.machine_st.b)
-                                            .prelude
-                                            .num_cells;
-
-                                        self.machine_st.cc = unsafe {
-                                            self.machine_st.stack
-                                                [stack_loc!(OrFrame, self.machine_st.b, n - 1)]
-                                            .to_fixnum_or_cut_point_unchecked()
-                                        }
-                                        .get_num()
-                                            as usize;
-
                                         if next_i > 0 {
                                             match self.find_living_dynamic_else(p + next_i) {
                                                 Some(_) => {
@@ -1909,6 +1731,10 @@ impl Machine {
                                 }
                             }
                             None => {
+                                if let FirstOrNext::Next = self.machine_st.dynamic_mode {
+                                    self.discard_dynamic_choice_point();
+                                }
+
                                 self.machine_st.fail = true;
                             }
                         }
@@ -1929,18 +1755,18 @@ impl Machine {
                     &Instruction::DefaultRetryMeElse(offset) => {
                         self.retry_me_else(offset);
                     }
-                    &Instruction::DefaultTrustMe(_) => {
+                    Instruction::DefaultTrustMe(_) => {
                         self.trust_me();
                     }
                     &Instruction::RetryMeElse(offset) => {
                         self.retry_me_else(offset);
                         increment_call_count!(self.machine_st);
                     }
-                    &Instruction::TrustMe(_) => {
+                    Instruction::TrustMe(_) => {
                         self.trust_me();
                         increment_call_count!(self.machine_st);
                     }
-                    &Instruction::NeckCut => {
+                    Instruction::NeckCut => {
                         self.machine_st.neck_cut();
                         self.machine_st.p += 1;
                     }
@@ -1981,7 +1807,7 @@ impl Machine {
                             continue
                         );
                     }
-                    &Instruction::DefaultCallAcyclicTerm => {
+                    Instruction::DefaultCallAcyclicTerm => {
                         let addr = self.deref_register(1);
 
                         if addr.is_ref() {
@@ -1995,7 +1821,7 @@ impl Machine {
 
                         self.machine_st.p += 1;
                     }
-                    &Instruction::DefaultExecuteAcyclicTerm => {
+                    Instruction::DefaultExecuteAcyclicTerm => {
                         let addr = self.deref_register(1);
 
                         if addr.is_ref() {
@@ -2009,23 +1835,23 @@ impl Machine {
 
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::DefaultCallArg => {
+                    Instruction::DefaultCallArg => {
                         try_or_throw!(self.machine_st, self.machine_st.try_arg(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::DefaultExecuteArg => {
+                    Instruction::DefaultExecuteArg => {
                         try_or_throw!(self.machine_st, self.machine_st.try_arg(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::DefaultCallCompare => {
+                    Instruction::DefaultCallCompare => {
                         try_or_throw!(self.machine_st, self.machine_st.compare(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::DefaultExecuteCompare => {
+                    Instruction::DefaultExecuteCompare => {
                         try_or_throw!(self.machine_st, self.machine_st.compare(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::DefaultCallTermGreaterThan => {
+                    Instruction::DefaultCallTermGreaterThan => {
                         let a1 = self.machine_st.registers[1];
                         let a2 = self.machine_st.registers[2];
 
@@ -2035,7 +1861,7 @@ impl Machine {
                             self.machine_st.backtrack();
                         }
                     }
-                    &Instruction::DefaultExecuteTermGreaterThan => {
+                    Instruction::DefaultExecuteTermGreaterThan => {
                         let a1 = self.machine_st.registers[1];
                         let a2 = self.machine_st.registers[2];
 
@@ -2045,7 +1871,7 @@ impl Machine {
                             self.machine_st.backtrack();
                         }
                     }
-                    &Instruction::DefaultCallTermLessThan => {
+                    Instruction::DefaultCallTermLessThan => {
                         let a1 = self.machine_st.registers[1];
                         let a2 = self.machine_st.registers[2];
 
@@ -2055,7 +1881,7 @@ impl Machine {
                             self.machine_st.backtrack();
                         }
                     }
-                    &Instruction::DefaultExecuteTermLessThan => {
+                    Instruction::DefaultExecuteTermLessThan => {
                         let a1 = self.machine_st.registers[1];
                         let a2 = self.machine_st.registers[2];
 
@@ -2065,7 +1891,7 @@ impl Machine {
                             self.machine_st.backtrack();
                         }
                     }
-                    &Instruction::DefaultCallTermGreaterThanOrEqual => {
+                    Instruction::DefaultCallTermGreaterThanOrEqual => {
                         let a1 = self.machine_st.registers[1];
                         let a2 = self.machine_st.registers[2];
 
@@ -2078,7 +1904,7 @@ impl Machine {
                             }
                         }
                     }
-                    &Instruction::DefaultExecuteTermGreaterThanOrEqual => {
+                    Instruction::DefaultExecuteTermGreaterThanOrEqual => {
                         let a1 = self.machine_st.registers[1];
                         let a2 = self.machine_st.registers[2];
 
@@ -2091,7 +1917,7 @@ impl Machine {
                             }
                         }
                     }
-                    &Instruction::DefaultCallTermLessThanOrEqual => {
+                    Instruction::DefaultCallTermLessThanOrEqual => {
                         let a1 = self.machine_st.registers[1];
                         let a2 = self.machine_st.registers[2];
 
@@ -2104,7 +1930,7 @@ impl Machine {
                             }
                         }
                     }
-                    &Instruction::DefaultExecuteTermLessThanOrEqual => {
+                    Instruction::DefaultExecuteTermLessThanOrEqual => {
                         let a1 = self.machine_st.registers[1];
                         let a2 = self.machine_st.registers[2];
 
@@ -2117,11 +1943,11 @@ impl Machine {
                             }
                         }
                     }
-                    &Instruction::DefaultCallCopyTerm => {
+                    Instruction::DefaultCallCopyTerm => {
                         self.machine_st.copy_term(AttrVarPolicy::DeepCopy);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::DefaultExecuteCopyTerm => {
+                    Instruction::DefaultExecuteCopyTerm => {
                         self.machine_st.copy_term(AttrVarPolicy::DeepCopy);
 
                         if self.machine_st.fail {
@@ -2130,7 +1956,7 @@ impl Machine {
                             self.machine_st.p = self.machine_st.cp;
                         }
                     }
-                    &Instruction::DefaultCallTermEqual => {
+                    Instruction::DefaultCallTermEqual => {
                         let a1 = self.machine_st.registers[1];
                         let a2 = self.machine_st.registers[2];
 
@@ -2140,7 +1966,7 @@ impl Machine {
                             self.machine_st.p += 1;
                         }
                     }
-                    &Instruction::DefaultExecuteTermEqual => {
+                    Instruction::DefaultExecuteTermEqual => {
                         let a1 = self.machine_st.registers[1];
                         let a2 = self.machine_st.registers[2];
 
@@ -2150,25 +1976,25 @@ impl Machine {
                             self.machine_st.p = self.machine_st.cp;
                         }
                     }
-                    &Instruction::DefaultCallGround => {
+                    Instruction::DefaultCallGround => {
                         if self.machine_st.ground_test() {
                             self.machine_st.backtrack();
                         } else {
                             self.machine_st.p += 1;
                         }
                     }
-                    &Instruction::DefaultExecuteGround => {
+                    Instruction::DefaultExecuteGround => {
                         if self.machine_st.ground_test() {
                             self.machine_st.backtrack();
                         } else {
                             self.machine_st.p = self.machine_st.cp;
                         }
                     }
-                    &Instruction::DefaultCallFunctor => {
+                    Instruction::DefaultCallFunctor => {
                         try_or_throw!(self.machine_st, self.machine_st.try_functor(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::DefaultExecuteFunctor => {
+                    Instruction::DefaultExecuteFunctor => {
                         try_or_throw!(self.machine_st, self.machine_st.try_functor(), continue);
 
                         if self.machine_st.fail {
@@ -2177,7 +2003,7 @@ impl Machine {
                             self.machine_st.p = self.machine_st.cp;
                         }
                     }
-                    &Instruction::DefaultCallTermNotEqual => {
+                    Instruction::DefaultCallTermNotEqual => {
                         let a1 = self.machine_st.registers[1];
                         let a2 = self.machine_st.registers[2];
 
@@ -2187,7 +2013,7 @@ impl Machine {
                             self.machine_st.p += 1;
                         }
                     }
-                    &Instruction::DefaultExecuteTermNotEqual => {
+                    Instruction::DefaultExecuteTermNotEqual => {
                         let a1 = self.machine_st.registers[1];
                         let a2 = self.machine_st.registers[2];
 
@@ -2197,19 +2023,19 @@ impl Machine {
                             self.machine_st.p = self.machine_st.cp;
                         }
                     }
-                    &Instruction::DefaultCallSort => {
+                    Instruction::DefaultCallSort => {
                         try_or_throw!(self.machine_st, self.machine_st.sort(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::DefaultExecuteSort => {
+                    Instruction::DefaultExecuteSort => {
                         try_or_throw!(self.machine_st, self.machine_st.sort(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::DefaultCallKeySort => {
+                    Instruction::DefaultCallKeySort => {
                         try_or_throw!(self.machine_st, self.machine_st.keysort(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::DefaultExecuteKeySort => {
+                    Instruction::DefaultExecuteKeySort => {
                         try_or_throw!(self.machine_st, self.machine_st.keysort(), continue);
 
                         if self.machine_st.fail {
@@ -2218,12 +2044,12 @@ impl Machine {
                             self.machine_st.p = self.machine_st.cp;
                         }
                     }
-                    &Instruction::DefaultCallIs(r, at) => {
-                        try_or_throw!(self.machine_st, self.machine_st.is(r, at), continue);
+                    &Instruction::DefaultCallIs(at_1, at_2) => {
+                        try_or_throw!(self.machine_st, self.machine_st.is(at_1, at_2), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::DefaultExecuteIs(r, at) => {
-                        try_or_throw!(self.machine_st, self.machine_st.is(r, at), continue);
+                    &Instruction::DefaultExecuteIs(at_1, at_2) => {
+                        try_or_throw!(self.machine_st, self.machine_st.is(at_1, at_2), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
                     Instruction::DefaultCallGetNumber(at) => {
@@ -2234,7 +2060,7 @@ impl Machine {
                         try_or_throw!(self.machine_st, self.machine_st.get_number(at), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallAcyclicTerm => {
+                    Instruction::CallAcyclicTerm => {
                         let addr = self.deref_register(1);
 
                         if addr.is_ref() {
@@ -2249,7 +2075,7 @@ impl Machine {
                         increment_call_count!(self.machine_st);
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecuteAcyclicTerm => {
+                    Instruction::ExecuteAcyclicTerm => {
                         let addr = self.deref_register(1);
 
                         if addr.is_ref() {
@@ -2264,7 +2090,7 @@ impl Machine {
                         increment_call_count!(self.machine_st);
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallArg => {
+                    Instruction::CallArg => {
                         try_or_throw!(self.machine_st, self.machine_st.try_arg(), continue);
 
                         if self.machine_st.fail {
@@ -2274,7 +2100,7 @@ impl Machine {
                             self.machine_st.p += 1;
                         }
                     }
-                    &Instruction::ExecuteArg => {
+                    Instruction::ExecuteArg => {
                         try_or_throw!(self.machine_st, self.machine_st.try_arg(), continue);
 
                         if self.machine_st.fail {
@@ -2284,7 +2110,7 @@ impl Machine {
                             self.machine_st.p = self.machine_st.cp;
                         }
                     }
-                    &Instruction::CallCompare => {
+                    Instruction::CallCompare => {
                         try_or_throw!(self.machine_st, self.machine_st.compare(), continue);
 
                         if self.machine_st.fail {
@@ -2294,7 +2120,7 @@ impl Machine {
                             self.machine_st.p += 1;
                         }
                     }
-                    &Instruction::ExecuteCompare => {
+                    Instruction::ExecuteCompare => {
                         try_or_throw!(self.machine_st, self.machine_st.compare(), continue);
 
                         if self.machine_st.fail {
@@ -2304,7 +2130,7 @@ impl Machine {
                             self.machine_st.p = self.machine_st.cp;
                         }
                     }
-                    &Instruction::CallTermGreaterThan => {
+                    Instruction::CallTermGreaterThan => {
                         let a1 = self.machine_st.registers[1];
                         let a2 = self.machine_st.registers[2];
 
@@ -2315,7 +2141,7 @@ impl Machine {
                             self.machine_st.backtrack();
                         }
                     }
-                    &Instruction::ExecuteTermGreaterThan => {
+                    Instruction::ExecuteTermGreaterThan => {
                         let a1 = self.machine_st.registers[1];
                         let a2 = self.machine_st.registers[2];
 
@@ -2326,7 +2152,7 @@ impl Machine {
                             self.machine_st.backtrack();
                         }
                     }
-                    &Instruction::CallTermLessThan => {
+                    Instruction::CallTermLessThan => {
                         let a1 = self.machine_st.registers[1];
                         let a2 = self.machine_st.registers[2];
 
@@ -2337,7 +2163,7 @@ impl Machine {
                             self.machine_st.backtrack();
                         }
                     }
-                    &Instruction::ExecuteTermLessThan => {
+                    Instruction::ExecuteTermLessThan => {
                         let a1 = self.machine_st.registers[1];
                         let a2 = self.machine_st.registers[2];
 
@@ -2348,7 +2174,7 @@ impl Machine {
                             self.machine_st.backtrack();
                         }
                     }
-                    &Instruction::CallTermGreaterThanOrEqual => {
+                    Instruction::CallTermGreaterThanOrEqual => {
                         let a1 = self.machine_st.registers[1];
                         let a2 = self.machine_st.registers[2];
 
@@ -2362,7 +2188,7 @@ impl Machine {
                             }
                         }
                     }
-                    &Instruction::ExecuteTermGreaterThanOrEqual => {
+                    Instruction::ExecuteTermGreaterThanOrEqual => {
                         let a1 = self.machine_st.registers[1];
                         let a2 = self.machine_st.registers[2];
 
@@ -2376,7 +2202,7 @@ impl Machine {
                             }
                         }
                     }
-                    &Instruction::CallTermLessThanOrEqual => {
+                    Instruction::CallTermLessThanOrEqual => {
                         let a1 = self.machine_st.registers[1];
                         let a2 = self.machine_st.registers[2];
 
@@ -2390,7 +2216,7 @@ impl Machine {
                             }
                         }
                     }
-                    &Instruction::ExecuteTermLessThanOrEqual => {
+                    Instruction::ExecuteTermLessThanOrEqual => {
                         let a1 = self.machine_st.registers[1];
                         let a2 = self.machine_st.registers[2];
 
@@ -2404,7 +2230,7 @@ impl Machine {
                             }
                         }
                     }
-                    &Instruction::CallCopyTerm => {
+                    Instruction::CallCopyTerm => {
                         self.machine_st.copy_term(AttrVarPolicy::DeepCopy);
 
                         if self.machine_st.fail {
@@ -2414,7 +2240,7 @@ impl Machine {
                             self.machine_st.p += 1;
                         }
                     }
-                    &Instruction::ExecuteCopyTerm => {
+                    Instruction::ExecuteCopyTerm => {
                         self.machine_st.copy_term(AttrVarPolicy::DeepCopy);
 
                         if self.machine_st.fail {
@@ -2424,7 +2250,7 @@ impl Machine {
                             self.machine_st.p = self.machine_st.cp;
                         }
                     }
-                    &Instruction::CallTermEqual => {
+                    Instruction::CallTermEqual => {
                         let a1 = self.machine_st.registers[1];
                         let a2 = self.machine_st.registers[2];
 
@@ -2435,7 +2261,7 @@ impl Machine {
                             self.machine_st.p += 1;
                         }
                     }
-                    &Instruction::ExecuteTermEqual => {
+                    Instruction::ExecuteTermEqual => {
                         let a1 = self.machine_st.registers[1];
                         let a2 = self.machine_st.registers[2];
 
@@ -2446,7 +2272,7 @@ impl Machine {
                             self.machine_st.p = self.machine_st.cp;
                         }
                     }
-                    &Instruction::CallGround => {
+                    Instruction::CallGround => {
                         if self.machine_st.ground_test() {
                             self.machine_st.backtrack();
                         } else {
@@ -2454,7 +2280,7 @@ impl Machine {
                             self.machine_st.p += 1;
                         }
                     }
-                    &Instruction::ExecuteGround => {
+                    Instruction::ExecuteGround => {
                         if self.machine_st.ground_test() {
                             self.machine_st.backtrack();
                         } else {
@@ -2462,7 +2288,7 @@ impl Machine {
                             self.machine_st.p = self.machine_st.cp;
                         }
                     }
-                    &Instruction::CallFunctor => {
+                    Instruction::CallFunctor => {
                         try_or_throw!(self.machine_st, self.machine_st.try_functor(), continue);
 
                         if self.machine_st.fail {
@@ -2472,7 +2298,7 @@ impl Machine {
                             self.machine_st.p += 1;
                         }
                     }
-                    &Instruction::ExecuteFunctor => {
+                    Instruction::ExecuteFunctor => {
                         try_or_throw!(self.machine_st, self.machine_st.try_functor(), continue);
 
                         if self.machine_st.fail {
@@ -2482,7 +2308,7 @@ impl Machine {
                             self.machine_st.p = self.machine_st.cp;
                         }
                     }
-                    &Instruction::CallTermNotEqual => {
+                    Instruction::CallTermNotEqual => {
                         let a1 = self.machine_st.registers[1];
                         let a2 = self.machine_st.registers[2];
 
@@ -2493,7 +2319,7 @@ impl Machine {
                             self.machine_st.p += 1;
                         }
                     }
-                    &Instruction::ExecuteTermNotEqual => {
+                    Instruction::ExecuteTermNotEqual => {
                         let a1 = self.machine_st.registers[1];
                         let a2 = self.machine_st.registers[2];
 
@@ -2504,7 +2330,7 @@ impl Machine {
                             self.machine_st.p = self.machine_st.cp;
                         }
                     }
-                    &Instruction::CallSort => {
+                    Instruction::CallSort => {
                         try_or_throw!(self.machine_st, self.machine_st.sort(), continue);
 
                         if self.machine_st.fail {
@@ -2514,7 +2340,7 @@ impl Machine {
                             self.machine_st.p += 1;
                         }
                     }
-                    &Instruction::ExecuteSort => {
+                    Instruction::ExecuteSort => {
                         try_or_throw!(self.machine_st, self.machine_st.sort(), continue);
 
                         if self.machine_st.fail {
@@ -2524,7 +2350,7 @@ impl Machine {
                             self.machine_st.p = self.machine_st.cp;
                         }
                     }
-                    &Instruction::CallKeySort => {
+                    Instruction::CallKeySort => {
                         try_or_throw!(self.machine_st, self.machine_st.keysort(), continue);
 
                         if self.machine_st.fail {
@@ -2534,7 +2360,7 @@ impl Machine {
                             self.machine_st.p += 1;
                         }
                     }
-                    &Instruction::ExecuteKeySort => {
+                    Instruction::ExecuteKeySort => {
                         try_or_throw!(self.machine_st, self.machine_st.keysort(), continue);
 
                         if self.machine_st.fail {
@@ -2544,8 +2370,8 @@ impl Machine {
                             self.machine_st.p = self.machine_st.cp;
                         }
                     }
-                    &Instruction::CallIs(r, at) => {
-                        try_or_throw!(self.machine_st, self.machine_st.is(r, at), continue);
+                    &Instruction::CallIs(at_1, at_2) => {
+                        try_or_throw!(self.machine_st, self.machine_st.is(at_1, at_2), continue);
 
                         if self.machine_st.fail {
                             self.machine_st.backtrack();
@@ -2554,8 +2380,8 @@ impl Machine {
                             self.machine_st.p += 1;
                         }
                     }
-                    &Instruction::ExecuteIs(r, at) => {
-                        try_or_throw!(self.machine_st, self.machine_st.is(r, at), continue);
+                    &Instruction::ExecuteIs(at_1, at_2) => {
+                        try_or_throw!(self.machine_st, self.machine_st.is(at_1, at_2), continue);
 
                         if self.machine_st.fail {
                             self.machine_st.backtrack();
@@ -2656,7 +2482,7 @@ impl Machine {
                             self.machine_st.backtrack();
                         }
                     }
-                    Instruction::CallNumberLessThanOrEqual(ref at_1, ref at_2) => {
+                    Instruction::CallNumberLessThanOrEqual(at_1, at_2) => {
                         let n1 = try_or_throw!(
                             self.machine_st,
                             self.machine_st.get_number(at_1),
@@ -2671,6 +2497,7 @@ impl Machine {
                         match n1.cmp(&n2) {
                             Ordering::Less | Ordering::Equal => {
                                 increment_call_count!(self.machine_st);
+                                self.machine_st.pop_interms(at_1, at_2);
                                 self.machine_st.p += 1;
                             }
                             _ => {
@@ -2678,7 +2505,7 @@ impl Machine {
                             }
                         }
                     }
-                    Instruction::ExecuteNumberLessThanOrEqual(ref at_1, ref at_2) => {
+                    Instruction::ExecuteNumberLessThanOrEqual(at_1, at_2) => {
                         let n1 = try_or_throw!(
                             self.machine_st,
                             self.machine_st.get_number(at_1),
@@ -2693,6 +2520,7 @@ impl Machine {
                         match n1.cmp(&n2) {
                             Ordering::Less | Ordering::Equal => {
                                 increment_call_count!(self.machine_st);
+                                self.machine_st.pop_interms(at_1, at_2);
                                 self.machine_st.p = self.machine_st.cp;
                             }
                             _ => {
@@ -2700,7 +2528,7 @@ impl Machine {
                             }
                         }
                     }
-                    Instruction::CallNumberEqual(ref at_1, ref at_2) => {
+                    Instruction::CallNumberEqual(at_1, at_2) => {
                         let n1 = try_or_throw!(
                             self.machine_st,
                             self.machine_st.get_number(at_1),
@@ -2715,6 +2543,7 @@ impl Machine {
                         match n1.cmp(&n2) {
                             Ordering::Equal => {
                                 increment_call_count!(self.machine_st);
+                                self.machine_st.pop_interms(at_1, at_2);
                                 self.machine_st.p += 1;
                             }
                             _ => {
@@ -2722,7 +2551,7 @@ impl Machine {
                             }
                         }
                     }
-                    Instruction::ExecuteNumberEqual(ref at_1, ref at_2) => {
+                    Instruction::ExecuteNumberEqual(at_1, at_2) => {
                         let n1 = try_or_throw!(
                             self.machine_st,
                             self.machine_st.get_number(at_1),
@@ -2737,6 +2566,7 @@ impl Machine {
                         match n1.cmp(&n2) {
                             Ordering::Equal => {
                                 increment_call_count!(self.machine_st);
+                                self.machine_st.pop_interms(at_1, at_2);
                                 self.machine_st.p = self.machine_st.cp;
                             }
                             _ => {
@@ -2744,7 +2574,7 @@ impl Machine {
                             }
                         }
                     }
-                    Instruction::CallNumberNotEqual(ref at_1, ref at_2) => {
+                    Instruction::CallNumberNotEqual(at_1, at_2) => {
                         let n1 = try_or_throw!(
                             self.machine_st,
                             self.machine_st.get_number(at_1),
@@ -2762,11 +2592,12 @@ impl Machine {
                             }
                             _ => {
                                 increment_call_count!(self.machine_st);
+                                self.machine_st.pop_interms(at_1, at_2);
                                 self.machine_st.p += 1;
                             }
                         }
                     }
-                    Instruction::ExecuteNumberNotEqual(ref at_1, ref at_2) => {
+                    Instruction::ExecuteNumberNotEqual(at_1, at_2) => {
                         let n1 = try_or_throw!(
                             self.machine_st,
                             self.machine_st.get_number(at_1),
@@ -2784,11 +2615,12 @@ impl Machine {
                             }
                             _ => {
                                 increment_call_count!(self.machine_st);
+                                self.machine_st.pop_interms(at_1, at_2);
                                 self.machine_st.p = self.machine_st.cp;
                             }
                         }
                     }
-                    Instruction::CallNumberGreaterThanOrEqual(ref at_1, ref at_2) => {
+                    Instruction::CallNumberGreaterThanOrEqual(at_1, at_2) => {
                         let n1 = try_or_throw!(
                             self.machine_st,
                             self.machine_st.get_number(at_1),
@@ -2803,6 +2635,7 @@ impl Machine {
                         match n1.cmp(&n2) {
                             Ordering::Greater | Ordering::Equal => {
                                 increment_call_count!(self.machine_st);
+                                self.machine_st.pop_interms(at_1, at_2);
                                 self.machine_st.p += 1;
                             }
                             _ => {
@@ -2810,7 +2643,7 @@ impl Machine {
                             }
                         }
                     }
-                    Instruction::ExecuteNumberGreaterThanOrEqual(ref at_1, ref at_2) => {
+                    Instruction::ExecuteNumberGreaterThanOrEqual(at_1, at_2) => {
                         let n1 = try_or_throw!(
                             self.machine_st,
                             self.machine_st.get_number(at_1),
@@ -2825,6 +2658,7 @@ impl Machine {
                         match n1.cmp(&n2) {
                             Ordering::Greater | Ordering::Equal => {
                                 increment_call_count!(self.machine_st);
+                                self.machine_st.pop_interms(at_1, at_2);
                                 self.machine_st.p = self.machine_st.cp;
                             }
                             _ => {
@@ -2832,7 +2666,7 @@ impl Machine {
                             }
                         }
                     }
-                    Instruction::CallNumberGreaterThan(ref at_1, ref at_2) => {
+                    Instruction::CallNumberGreaterThan(at_1, at_2) => {
                         let n1 = try_or_throw!(
                             self.machine_st,
                             self.machine_st.get_number(at_1),
@@ -2847,6 +2681,7 @@ impl Machine {
                         match n1.cmp(&n2) {
                             Ordering::Greater => {
                                 increment_call_count!(self.machine_st);
+                                self.machine_st.pop_interms(at_1, at_2);
                                 self.machine_st.p += 1;
                             }
                             _ => {
@@ -2854,7 +2689,7 @@ impl Machine {
                             }
                         }
                     }
-                    Instruction::ExecuteNumberGreaterThan(ref at_1, ref at_2) => {
+                    Instruction::ExecuteNumberGreaterThan(at_1, at_2) => {
                         let n1 = try_or_throw!(
                             self.machine_st,
                             self.machine_st.get_number(at_1),
@@ -2869,6 +2704,7 @@ impl Machine {
                         match n1.cmp(&n2) {
                             Ordering::Greater => {
                                 increment_call_count!(self.machine_st);
+                                self.machine_st.pop_interms(at_1, at_2);
                                 self.machine_st.p = self.machine_st.cp;
                             }
                             _ => {
@@ -2876,7 +2712,7 @@ impl Machine {
                             }
                         }
                     }
-                    Instruction::CallNumberLessThan(ref at_1, ref at_2) => {
+                    Instruction::CallNumberLessThan(at_1, at_2) => {
                         let n1 = try_or_throw!(
                             self.machine_st,
                             self.machine_st.get_number(at_1),
@@ -2891,6 +2727,7 @@ impl Machine {
                         match n1.cmp(&n2) {
                             Ordering::Less => {
                                 increment_call_count!(self.machine_st);
+                                self.machine_st.pop_interms(at_1, at_2);
                                 self.machine_st.p += 1;
                             }
                             _ => {
@@ -2898,7 +2735,7 @@ impl Machine {
                             }
                         }
                     }
-                    Instruction::ExecuteNumberLessThan(ref at_1, ref at_2) => {
+                    Instruction::ExecuteNumberLessThan(at_1, at_2) => {
                         let n1 = try_or_throw!(
                             self.machine_st,
                             self.machine_st.get_number(at_1),
@@ -2913,6 +2750,7 @@ impl Machine {
                         match n1.cmp(&n2) {
                             Ordering::Less => {
                                 increment_call_count!(self.machine_st);
+                                self.machine_st.pop_interms(at_1, at_2);
                                 self.machine_st.p = self.machine_st.cp;
                             }
                             _ => {
@@ -2920,7 +2758,7 @@ impl Machine {
                             }
                         }
                     }
-                    Instruction::DefaultCallNumberLessThanOrEqual(ref at_1, ref at_2) => {
+                    Instruction::DefaultCallNumberLessThanOrEqual(at_1, at_2) => {
                         let n1 = try_or_throw!(
                             self.machine_st,
                             self.machine_st.get_number(at_1),
@@ -2934,6 +2772,7 @@ impl Machine {
 
                         match n1.cmp(&n2) {
                             Ordering::Less | Ordering::Equal => {
+                                self.machine_st.pop_interms(at_1, at_2);
                                 self.machine_st.p += 1;
                             }
                             _ => {
@@ -2941,7 +2780,7 @@ impl Machine {
                             }
                         }
                     }
-                    Instruction::DefaultExecuteNumberLessThanOrEqual(ref at_1, ref at_2) => {
+                    Instruction::DefaultExecuteNumberLessThanOrEqual(at_1, at_2) => {
                         let n1 = try_or_throw!(
                             self.machine_st,
                             self.machine_st.get_number(at_1),
@@ -2955,6 +2794,7 @@ impl Machine {
 
                         match n1.cmp(&n2) {
                             Ordering::Less | Ordering::Equal => {
+                                self.machine_st.pop_interms(at_1, at_2);
                                 self.machine_st.p = self.machine_st.cp;
                             }
                             _ => {
@@ -2962,7 +2802,7 @@ impl Machine {
                             }
                         }
                     }
-                    Instruction::DefaultCallNumberNotEqual(ref at_1, ref at_2) => {
+                    Instruction::DefaultCallNumberNotEqual(at_1, at_2) => {
                         let n1 = try_or_throw!(
                             self.machine_st,
                             self.machine_st.get_number(at_1),
@@ -2979,11 +2819,12 @@ impl Machine {
                                 self.machine_st.backtrack();
                             }
                             _ => {
+                                self.machine_st.pop_interms(at_1, at_2);
                                 self.machine_st.p += 1;
                             }
                         }
                     }
-                    Instruction::DefaultExecuteNumberNotEqual(ref at_1, ref at_2) => {
+                    Instruction::DefaultExecuteNumberNotEqual(at_1, at_2) => {
                         let n1 = try_or_throw!(
                             self.machine_st,
                             self.machine_st.get_number(at_1),
@@ -3000,11 +2841,12 @@ impl Machine {
                                 self.machine_st.backtrack();
                             }
                             _ => {
+                                self.machine_st.pop_interms(at_1, at_2);
                                 self.machine_st.p = self.machine_st.cp;
                             }
                         }
                     }
-                    Instruction::DefaultCallNumberEqual(ref at_1, ref at_2) => {
+                    Instruction::DefaultCallNumberEqual(at_1, at_2) => {
                         let n1 = try_or_throw!(
                             self.machine_st,
                             self.machine_st.get_number(at_1),
@@ -3018,6 +2860,7 @@ impl Machine {
 
                         match n1.cmp(&n2) {
                             Ordering::Equal => {
+                                self.machine_st.pop_interms(at_1, at_2);
                                 self.machine_st.p += 1;
                             }
                             _ => {
@@ -3025,7 +2868,7 @@ impl Machine {
                             }
                         }
                     }
-                    Instruction::DefaultExecuteNumberEqual(ref at_1, ref at_2) => {
+                    Instruction::DefaultExecuteNumberEqual(at_1, at_2) => {
                         let n1 = try_or_throw!(
                             self.machine_st,
                             self.machine_st.get_number(at_1),
@@ -3039,6 +2882,7 @@ impl Machine {
 
                         match n1.cmp(&n2) {
                             Ordering::Equal => {
+                                self.machine_st.pop_interms(at_1, at_2);
                                 self.machine_st.p = self.machine_st.cp;
                             }
                             _ => {
@@ -3046,7 +2890,7 @@ impl Machine {
                             }
                         }
                     }
-                    Instruction::DefaultCallNumberGreaterThanOrEqual(ref at_1, ref at_2) => {
+                    Instruction::DefaultCallNumberGreaterThanOrEqual(at_1, at_2) => {
                         let n1 = try_or_throw!(
                             self.machine_st,
                             self.machine_st.get_number(at_1),
@@ -3060,6 +2904,7 @@ impl Machine {
 
                         match n1.cmp(&n2) {
                             Ordering::Greater | Ordering::Equal => {
+                                self.machine_st.pop_interms(at_1, at_2);
                                 self.machine_st.p += 1;
                             }
                             _ => {
@@ -3067,7 +2912,7 @@ impl Machine {
                             }
                         }
                     }
-                    Instruction::DefaultExecuteNumberGreaterThanOrEqual(ref at_1, ref at_2) => {
+                    Instruction::DefaultExecuteNumberGreaterThanOrEqual(at_1, at_2) => {
                         let n1 = try_or_throw!(
                             self.machine_st,
                             self.machine_st.get_number(at_1),
@@ -3081,6 +2926,7 @@ impl Machine {
 
                         match n1.cmp(&n2) {
                             Ordering::Greater | Ordering::Equal => {
+                                self.machine_st.pop_interms(at_1, at_2);
                                 self.machine_st.p = self.machine_st.cp;
                             }
                             _ => {
@@ -3088,7 +2934,7 @@ impl Machine {
                             }
                         }
                     }
-                    Instruction::DefaultCallNumberGreaterThan(ref at_1, ref at_2) => {
+                    Instruction::DefaultCallNumberGreaterThan(at_1, at_2) => {
                         let n1 = try_or_throw!(
                             self.machine_st,
                             self.machine_st.get_number(at_1),
@@ -3102,6 +2948,7 @@ impl Machine {
 
                         match n1.cmp(&n2) {
                             Ordering::Greater => {
+                                self.machine_st.pop_interms(at_1, at_2);
                                 self.machine_st.p += 1;
                             }
                             _ => {
@@ -3109,7 +2956,7 @@ impl Machine {
                             }
                         }
                     }
-                    Instruction::DefaultExecuteNumberGreaterThan(ref at_1, ref at_2) => {
+                    Instruction::DefaultExecuteNumberGreaterThan(at_1, at_2) => {
                         let n1 = try_or_throw!(
                             self.machine_st,
                             self.machine_st.get_number(at_1),
@@ -3123,6 +2970,7 @@ impl Machine {
 
                         match n1.cmp(&n2) {
                             Ordering::Greater => {
+                                self.machine_st.pop_interms(at_1, at_2);
                                 self.machine_st.p = self.machine_st.cp;
                             }
                             _ => {
@@ -3130,7 +2978,7 @@ impl Machine {
                             }
                         }
                     }
-                    Instruction::DefaultCallNumberLessThan(ref at_1, ref at_2) => {
+                    Instruction::DefaultCallNumberLessThan(at_1, at_2) => {
                         let n1 = try_or_throw!(
                             self.machine_st,
                             self.machine_st.get_number(at_1),
@@ -3144,6 +2992,7 @@ impl Machine {
 
                         match n1.cmp(&n2) {
                             Ordering::Less => {
+                                self.machine_st.pop_interms(at_1, at_2);
                                 self.machine_st.p += 1;
                             }
                             _ => {
@@ -3151,7 +3000,7 @@ impl Machine {
                             }
                         }
                     }
-                    Instruction::DefaultExecuteNumberLessThan(ref at_1, ref at_2) => {
+                    Instruction::DefaultExecuteNumberLessThan(at_1, at_2) => {
                         let n1 = try_or_throw!(
                             self.machine_st,
                             self.machine_st.get_number(at_1),
@@ -3165,6 +3014,7 @@ impl Machine {
 
                         match n1.cmp(&n2) {
                             Ordering::Less => {
+                                self.machine_st.pop_interms(at_1, at_2);
                                 self.machine_st.p = self.machine_st.cp;
                             }
                             _ => {
@@ -3435,15 +3285,12 @@ impl Machine {
                             .store(self.machine_st.deref(self.machine_st[r]));
 
                         read_heap_cell!(d,
-                            (HeapCellValueTag::Cons, ptr) => {
-                                match_untyped_arena_ptr!(ptr,
-                                     (ArenaHeaderTag::Rational | ArenaHeaderTag::Integer, _r) => {
-                                         self.machine_st.p += 1;
-                                     }
-                                     _ => {
-                                         self.machine_st.backtrack();
-                                     }
-                                );
+                            (HeapCellValueTag::Cons, cons_ptr) => {
+                                if matches!(cons_ptr.get_tag(), ArenaHeaderTag::Rational | ArenaHeaderTag::Integer) {
+                                    self.machine_st.p += 1;
+                                } else {
+                                    self.machine_st.backtrack();
+                                }
                             }
                             (HeapCellValueTag::Fixnum) => {
                                 self.machine_st.p += 1;
@@ -3459,15 +3306,12 @@ impl Machine {
                             .store(self.machine_st.deref(self.machine_st[r]));
 
                         read_heap_cell!(d,
-                            (HeapCellValueTag::Cons, ptr) => {
-                                match_untyped_arena_ptr!(ptr,
-                                     (ArenaHeaderTag::Rational | ArenaHeaderTag::Integer, _r) => {
-                                         self.machine_st.p = self.machine_st.cp;
-                                     }
-                                     _ => {
-                                         self.machine_st.backtrack();
-                                     }
-                                );
+                            (HeapCellValueTag::Cons, cons_ptr) => {
+                                if matches!(cons_ptr.get_tag(), ArenaHeaderTag::Rational | ArenaHeaderTag::Integer) {
+                                    self.machine_st.p = self.machine_st.cp;
+                                } else {
+                                    self.machine_st.backtrack();
+                                }
                             }
                             (HeapCellValueTag::Fixnum) => {
                                 self.machine_st.p = self.machine_st.cp;
@@ -3623,153 +3467,237 @@ impl Machine {
                     &Instruction::RevJmpBy(offset) => {
                         self.machine_st.p -= offset;
                     }
-                    &Instruction::Proceed => {
+                    Instruction::Proceed => {
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    Instruction::IndexingCode(ref indexing_lines) => {
-                        match &indexing_lines[self.machine_st.oip as usize] {
-                            IndexingLine::Indexing(_) => {
-                                self.execute_switch_on_term();
+                    &Instruction::IndexingCode {
+                        var_offset,
+                        is_extensible,
+                        ..
+                    } => {
+                        if self.machine_st.oip == 0 && self.machine_st.iip == 0 {
+                            if let Some(view) = IndexedClauseView::try_from_code(
+                                &mut self.code[self.machine_st.p..],
+                            ) {
+                                #[inline]
+                                fn dynamic_external_of_clause_is_valid(
+                                    machine: &mut Machine,
+                                    p: usize,
+                                ) -> bool {
+                                    if let Instruction::DynamicInternalElse(..) = machine.code[p] {
+                                        machine.machine_st.dynamic_mode = FirstOrNext::First;
+                                        return true;
+                                    }
 
-                                if self.machine_st.fail {
-                                    self.machine_st.backtrack();
+                                    if let Instruction::DynamicInternalElse(birth, death, _) =
+                                        machine.code[p - 1]
+                                    {
+                                        return machine
+                                            .machine_st
+                                            .is_living_dynamic_clause(birth, death);
+                                    }
+
+                                    true
                                 }
-                            }
-                            IndexingLine::IndexedChoice(ref indexed_choice) => {
-                                match indexed_choice[self.machine_st.iip as usize] {
-                                    IndexedChoiceInstruction::Try(offset) => {
-                                        backtrack_on_resource_error!(
-                                            self.machine_st,
-                                            self.indexed_try(offset),
-                                            continue
-                                        );
-                                    }
-                                    IndexedChoiceInstruction::Retry(l) => {
-                                        self.retry(l);
-                                        increment_call_count!(self.machine_st);
-                                    }
-                                    IndexedChoiceInstruction::DefaultRetry(l) => {
-                                        self.retry(l);
-                                    }
-                                    IndexedChoiceInstruction::Trust(l) => {
-                                        self.trust(l);
-                                        increment_call_count!(self.machine_st);
-                                    }
-                                    IndexedChoiceInstruction::DefaultTrust(l) => {
-                                        self.trust(l);
-                                    }
-                                }
-                            }
-                            IndexingLine::DynamicIndexedChoice(_) => {
-                                let p = self.machine_st.p;
 
-                                match self
-                                    .find_living_dynamic(self.machine_st.oip, self.machine_st.iip)
-                                {
-                                    Some((offset, oi, ii, is_next_clause)) => {
-                                        self.machine_st.p = p;
-                                        self.machine_st.oip = oi;
-                                        self.machine_st.iip = ii;
+                                match self.machine_st.switch_on_term(view, is_extensible) {
+                                    SwitchOnTermResult::Fail => {
+                                        self.machine_st.fail = true;
+                                        self.machine_st.backtrack();
 
-                                        match self.machine_st.dynamic_mode {
-                                            FirstOrNext::First if !is_next_clause => {
-                                                self.machine_st.p = p + offset;
+                                        continue;
+                                    }
+                                    SwitchOnTermResult::External(o) => {
+                                        self.machine_st.p += o;
+                                        continue;
+                                    }
+                                    SwitchOnTermResult::Internal(o) => {
+                                        self.machine_st.oip = o as u32;
+                                        self.machine_st.iip = 0;
+                                    }
+                                    SwitchOnTermResult::DynamicInternal(o) => {
+                                        self.machine_st.dynamic_mode = FirstOrNext::First;
+
+                                        self.machine_st.oip = o as u32;
+                                        self.machine_st.iip = 0;
+                                    }
+                                    SwitchOnTermResult::Variadic => {
+                                        if let ExternalIndexingCodePtr::Dynamic(o) = var_offset {
+                                            let p = self.machine_st.p;
+
+                                            if !dynamic_external_of_clause_is_valid(self, p + o) {
+                                                self.machine_st.fail = true;
+                                                self.machine_st.backtrack();
+
+                                                continue;
+                                            } else {
+                                                self.machine_st.p += o;
                                             }
-                                            FirstOrNext::First => {
-                                                // there's a leading DynamicElse that sets self.machine_st.cc.
-                                                // self.machine_st.cc = self.machine_st.global_clock;
+                                        } else {
+                                            self.machine_st.p += var_offset.offset();
+                                        }
 
-                                                // see that there is a following dynamic_else
-                                                // clause so we avoid generating a choice
-                                                // point in case there isn't.
-                                                match self.find_living_dynamic(oi, ii + 1) {
-                                                    Some(_) => {
-                                                        self.machine_st.registers
-                                                            [self.machine_st.num_of_args + 1] = fixnum_as_cell!(
-                                                            /* FIXME this is not safe */
-                                                            unsafe {
-                                                                Fixnum::build_with_unchecked(
-                                                                    self.machine_st.cc as i64,
-                                                                )
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                unreachable!(
+                                    "this statically cannot fail under the definition of try_from_code"
+                                )
+                            }
+                        }
+
+                        if let Instruction::IndexingCode {
+                            code: indexing_code,
+                            ..
+                        } = &self.code[self.machine_st.p]
+                        {
+                            match &indexing_code[self.machine_st.oip as usize] {
+                                IndexingLine::StaticIndexedChoice(indexed_choice) => {
+                                    match indexed_choice.offsets[self.machine_st.iip as usize] {
+                                        StaticIndexedChoiceInstructionOffset::Try(offset) => {
+                                            backtrack_on_resource_error!(
+                                                self.machine_st,
+                                                self.indexed_try(offset),
+                                                continue
+                                            );
+                                        }
+                                        StaticIndexedChoiceInstructionOffset::Retry(l) => {
+                                            self.retry(l);
+                                            increment_call_count!(self.machine_st);
+                                        }
+                                        StaticIndexedChoiceInstructionOffset::DefaultRetry(l) => {
+                                            self.retry(l);
+                                        }
+                                        StaticIndexedChoiceInstructionOffset::Trust(l) => {
+                                            self.trust(l);
+                                            increment_call_count!(self.machine_st);
+                                        }
+                                        StaticIndexedChoiceInstructionOffset::DefaultTrust(l) => {
+                                            self.trust(l);
+                                        }
+                                    }
+                                }
+                                IndexingLine::DynamicIndexedChoice(_) => {
+                                    let p = self.machine_st.p;
+
+                                    if let FirstOrNext::Next = self.machine_st.dynamic_mode {
+                                        self.restore_dynamic_clock();
+                                    }
+
+                                    match self.find_living_dynamic(
+                                        self.machine_st.oip,
+                                        self.machine_st.iip,
+                                    ) {
+                                        Some((offset, oi, ii, is_next_clause)) => {
+                                            self.machine_st.p = p;
+                                            self.machine_st.oip = oi;
+                                            self.machine_st.iip = ii;
+
+                                            match self.machine_st.dynamic_mode {
+                                                FirstOrNext::First if !is_next_clause => {
+                                                    self.machine_st.p = p + offset;
+                                                }
+                                                FirstOrNext::First => {
+                                                    // there's a leading DynamicElse that sets self.machine_st.cc.
+                                                    // self.machine_st.cc = self.machine_st.global_clock;
+
+                                                    // see that there is a following dynamic_else
+                                                    // clause so we avoid generating a choice
+                                                    // point in case there isn't.
+                                                    match self.find_living_dynamic(oi, ii + 1) {
+                                                        Some((_, _, ii, _)) => {
+                                                            self.machine_st.registers
+                                                                [self.machine_st.num_of_args + 1] = fixnum_as_cell!(
+                                                                /* FIXME this is not safe */
+                                                                unsafe {
+                                                                    Fixnum::build_with_unchecked(
+                                                                        self.machine_st.cc as i64,
+                                                                    )
+                                                                }
+                                                            );
+
+                                                            self.machine_st.num_of_args += 1;
+                                                            // indexed_try is about to increment the
+                                                            // register so decrement it
+                                                            self.machine_st.iip = ii - 1;
+                                                            backtrack_on_resource_error!(
+                                                                self.machine_st,
+                                                                self.indexed_try(offset),
+                                                                continue
+                                                            );
+                                                            self.machine_st.num_of_args -= 1;
+                                                        }
+                                                        None => {
+                                                            self.machine_st.p = p + offset;
+                                                            self.machine_st.oip = 0;
+                                                            self.machine_st.iip = 0;
+                                                        }
+                                                    }
+                                                }
+                                                FirstOrNext::Next => {
+                                                    let b = self.machine_st.b;
+
+                                                    if is_next_clause {
+                                                        match self.find_living_dynamic(
+                                                            self.machine_st.oip,
+                                                            ii + 1,
+                                                        ) {
+                                                            // if we're executing the last instruction
+                                                            // of the internal block pointed to by
+                                                            // self.machine_st.iip, we want trust, not retry.
+                                                            // this is true iff ii + 1 < len.
+                                                            Some((_, _, ii, _)) => {
+                                                                self.retry(offset);
+                                                                self.machine_st
+                                                                    .stack
+                                                                    .index_or_frame_mut(b)
+                                                                    .prelude
+                                                                    .biip = ii;
+
+                                                                increment_call_count!(
+                                                                    self.machine_st
+                                                                );
                                                             }
-                                                        );
-
-                                                        self.machine_st.num_of_args += 1;
-                                                        backtrack_on_resource_error!(
-                                                            self.machine_st,
-                                                            self.indexed_try(offset),
-                                                            continue
-                                                        );
-                                                        self.machine_st.num_of_args -= 1;
-                                                    }
-                                                    None => {
-                                                        self.machine_st.p = p + offset;
-                                                        self.machine_st.oip = 0;
-                                                        self.machine_st.iip = 0;
-                                                    }
-                                                }
-                                            }
-                                            FirstOrNext::Next => {
-                                                let b = self.machine_st.b;
-                                                let n = self
-                                                    .machine_st
-                                                    .stack
-                                                    .index_or_frame(b)
-                                                    .prelude
-                                                    .num_cells;
-
-                                                self.machine_st.cc = unsafe {
-                                                    self.machine_st.stack
-                                                        [stack_loc!(OrFrame, b, n - 1)]
-                                                    .to_fixnum_or_cut_point_unchecked()
-                                                }
-                                                .get_num()
-                                                    as usize;
-
-                                                if is_next_clause {
-                                                    match self.find_living_dynamic(
-                                                        self.machine_st.oip,
-                                                        self.machine_st.iip + 1,
-                                                    ) {
-                                                        // if we're executing the last instruction
-                                                        // of the internal block pointed to by
-                                                        // self.machine_st.iip, we want trust, not retry.
-                                                        // this is true iff ii + 1 < len.
-                                                        Some(_) => {
-                                                            self.retry(offset);
-                                                            increment_call_count!(self.machine_st);
+                                                            _ => {
+                                                                self.trust(offset);
+                                                                increment_call_count!(
+                                                                    self.machine_st
+                                                                );
+                                                            }
                                                         }
-                                                        _ => {
-                                                            self.trust(offset);
-                                                            increment_call_count!(self.machine_st);
-                                                        }
+                                                    } else {
+                                                        self.trust(offset);
+                                                        increment_call_count!(self.machine_st);
                                                     }
-                                                } else {
-                                                    self.trust(offset);
-                                                    increment_call_count!(self.machine_st);
                                                 }
                                             }
                                         }
-                                    }
-                                    None => {
-                                        self.machine_st.fail = true;
-                                    }
-                                }
+                                        None => {
+                                            if let FirstOrNext::Next = self.machine_st.dynamic_mode
+                                            {
+                                                self.discard_dynamic_choice_point();
+                                            }
 
-                                self.machine_st.dynamic_mode = FirstOrNext::Next;
+                                            self.machine_st.fail = true;
+                                        }
+                                    }
 
-                                if self.machine_st.fail {
-                                    self.machine_st.backtrack();
+                                    self.machine_st.dynamic_mode = FirstOrNext::Next;
+
+                                    if self.machine_st.fail {
+                                        self.machine_st.backtrack();
+                                    }
                                 }
                             }
                         }
                     }
                     //
-                    &Instruction::CallAtomChars => {
+                    Instruction::CallAtomChars => {
                         self.atom_chars();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteAtomChars => {
+                    Instruction::ExecuteAtomChars => {
                         self.atom_chars();
 
                         if self.machine_st.fail {
@@ -3778,7 +3706,7 @@ impl Machine {
                             self.machine_st.p = self.machine_st.cp;
                         }
                     }
-                    &Instruction::CallAtomCodes => {
+                    Instruction::CallAtomCodes => {
                         try_or_throw!(self.machine_st, self.atom_codes(), continue);
 
                         if self.machine_st.fail {
@@ -3787,7 +3715,7 @@ impl Machine {
                             self.machine_st.p += 1;
                         }
                     }
-                    &Instruction::ExecuteAtomCodes => {
+                    Instruction::ExecuteAtomCodes => {
                         try_or_throw!(self.machine_st, self.atom_codes(), continue);
 
                         if self.machine_st.fail {
@@ -3796,233 +3724,233 @@ impl Machine {
                             self.machine_st.p = self.machine_st.cp;
                         }
                     }
-                    &Instruction::CallAtomLength => {
+                    Instruction::CallAtomLength => {
                         self.atom_length();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteAtomLength => {
+                    Instruction::ExecuteAtomLength => {
                         self.atom_length();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallBindFromRegister => {
+                    Instruction::CallBindFromRegister => {
                         self.bind_from_register();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteBindFromRegister => {
+                    Instruction::ExecuteBindFromRegister => {
                         self.bind_from_register();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallContinuation => {
+                    Instruction::CallContinuation => {
                         try_or_throw!(self.machine_st, self.call_continuation(false), continue);
                     }
-                    &Instruction::ExecuteContinuation => {
+                    Instruction::ExecuteContinuation => {
                         try_or_throw!(self.machine_st, self.call_continuation(true), continue);
                     }
-                    &Instruction::CallCharCode => {
+                    Instruction::CallCharCode => {
                         try_or_throw!(self.machine_st, self.char_code(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteCharCode => {
+                    Instruction::ExecuteCharCode => {
                         try_or_throw!(self.machine_st, self.char_code(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallCharType => {
+                    Instruction::CallCharType => {
                         self.char_type();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteCharType => {
+                    Instruction::ExecuteCharType => {
                         self.char_type();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallCharsToNumber => {
+                    Instruction::CallCharsToNumber => {
                         try_or_throw!(self.machine_st, self.chars_to_number(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteCharsToNumber => {
+                    Instruction::ExecuteCharsToNumber => {
                         try_or_throw!(self.machine_st, self.chars_to_number(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallCodesToNumber => {
+                    Instruction::CallCodesToNumber => {
                         try_or_throw!(self.machine_st, self.codes_to_number(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteCodesToNumber => {
+                    Instruction::ExecuteCodesToNumber => {
                         try_or_throw!(self.machine_st, self.codes_to_number(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallCopyTermWithoutAttrVars => {
+                    Instruction::CallCopyTermWithoutAttrVars => {
                         self.copy_term_without_attr_vars();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteCopyTermWithoutAttrVars => {
+                    Instruction::ExecuteCopyTermWithoutAttrVars => {
                         self.copy_term_without_attr_vars();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallCheckCutPoint => {
+                    Instruction::CallCheckCutPoint => {
                         self.check_cut_point();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteCheckCutPoint => {
+                    Instruction::ExecuteCheckCutPoint => {
                         self.check_cut_point();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallClose => {
+                    Instruction::CallClose => {
                         try_or_throw!(self.machine_st, self.close(), continue);
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecuteClose => {
+                    Instruction::ExecuteClose => {
                         try_or_throw!(self.machine_st, self.close(), continue);
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallCopyToLiftedHeap => {
+                    Instruction::CallCopyToLiftedHeap => {
                         self.copy_to_lifted_heap();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteCopyToLiftedHeap => {
+                    Instruction::ExecuteCopyToLiftedHeap => {
                         self.copy_to_lifted_heap();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallCreatePartialString => {
+                    Instruction::CallCreatePartialString => {
                         self.create_partial_string();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteCreatePartialString => {
+                    Instruction::ExecuteCreatePartialString => {
                         self.create_partial_string();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallCurrentHostname => {
+                    Instruction::CallCurrentHostname => {
                         self.current_hostname();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteCurrentHostname => {
+                    Instruction::ExecuteCurrentHostname => {
                         self.current_hostname();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallCurrentInput => {
+                    Instruction::CallCurrentInput => {
                         try_or_throw!(self.machine_st, self.current_input(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteCurrentInput => {
+                    Instruction::ExecuteCurrentInput => {
                         try_or_throw!(self.machine_st, self.current_input(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallCurrentOutput => {
+                    Instruction::CallCurrentOutput => {
                         try_or_throw!(self.machine_st, self.current_output(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteCurrentOutput => {
+                    Instruction::ExecuteCurrentOutput => {
                         try_or_throw!(self.machine_st, self.current_output(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallDirectoryFiles => {
+                    Instruction::CallDirectoryFiles => {
                         try_or_throw!(self.machine_st, self.directory_files(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteDirectoryFiles => {
+                    Instruction::ExecuteDirectoryFiles => {
                         try_or_throw!(self.machine_st, self.directory_files(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallFileSize => {
+                    Instruction::CallFileSize => {
                         self.file_size();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteFileSize => {
+                    Instruction::ExecuteFileSize => {
                         self.file_size();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallFileExists => {
+                    Instruction::CallFileExists => {
                         self.file_exists();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteFileExists => {
+                    Instruction::ExecuteFileExists => {
                         self.file_exists();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallDirectoryExists => {
+                    Instruction::CallDirectoryExists => {
                         self.directory_exists();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteDirectoryExists => {
+                    Instruction::ExecuteDirectoryExists => {
                         self.directory_exists();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallDirectorySeparator => {
+                    Instruction::CallDirectorySeparator => {
                         self.directory_separator();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteDirectorySeparator => {
+                    Instruction::ExecuteDirectorySeparator => {
                         self.directory_separator();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallMakeDirectory => {
+                    Instruction::CallMakeDirectory => {
                         self.make_directory();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteMakeDirectory => {
+                    Instruction::ExecuteMakeDirectory => {
                         self.make_directory();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallMakeDirectoryPath => {
+                    Instruction::CallMakeDirectoryPath => {
                         self.make_directory_path();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteMakeDirectoryPath => {
+                    Instruction::ExecuteMakeDirectoryPath => {
                         self.make_directory_path();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallDeleteFile => {
+                    Instruction::CallDeleteFile => {
                         self.delete_file();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteDeleteFile => {
+                    Instruction::ExecuteDeleteFile => {
                         self.delete_file();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallRenameFile => {
+                    Instruction::CallRenameFile => {
                         self.rename_file();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteRenameFile => {
+                    Instruction::ExecuteRenameFile => {
                         self.rename_file();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallFileCopy => {
+                    Instruction::CallFileCopy => {
                         self.file_copy();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteFileCopy => {
+                    Instruction::ExecuteFileCopy => {
                         self.file_copy();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallWorkingDirectory => {
+                    Instruction::CallWorkingDirectory => {
                         try_or_throw!(self.machine_st, self.working_directory(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteWorkingDirectory => {
+                    Instruction::ExecuteWorkingDirectory => {
                         try_or_throw!(self.machine_st, self.working_directory(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallDeleteDirectory => {
+                    Instruction::CallDeleteDirectory => {
                         self.delete_directory();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteDeleteDirectory => {
+                    Instruction::ExecuteDeleteDirectory => {
                         self.delete_directory();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallPathCanonical => {
+                    Instruction::CallPathCanonical => {
                         try_or_throw!(self.machine_st, self.path_canonical(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecutePathCanonical => {
+                    Instruction::ExecutePathCanonical => {
                         try_or_throw!(self.machine_st, self.path_canonical(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallFileTime => {
+                    Instruction::CallFileTime => {
                         self.file_time();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteFileTime => {
+                    Instruction::ExecuteFileTime => {
                         self.file_time();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
@@ -4060,424 +3988,424 @@ impl Machine {
                             self.machine_st.backtrack();
                         }
                     }
-                    &Instruction::CallFetchGlobalVar => {
+                    Instruction::CallFetchGlobalVar => {
                         self.fetch_global_var();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteFetchGlobalVar => {
+                    Instruction::ExecuteFetchGlobalVar => {
                         self.fetch_global_var();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallFirstStream => {
+                    Instruction::CallFirstStream => {
                         self.first_stream();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteFirstStream => {
+                    Instruction::ExecuteFirstStream => {
                         self.first_stream();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallFlushOutput => {
+                    Instruction::CallFlushOutput => {
                         try_or_throw!(self.machine_st, self.flush_output(), continue);
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecuteFlushOutput => {
+                    Instruction::ExecuteFlushOutput => {
                         try_or_throw!(self.machine_st, self.flush_output(), continue);
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallGetByte => {
+                    Instruction::CallGetByte => {
                         try_or_throw!(self.machine_st, self.get_byte(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteGetByte => {
+                    Instruction::ExecuteGetByte => {
                         try_or_throw!(self.machine_st, self.get_byte(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallGetChar => {
+                    Instruction::CallGetChar => {
                         try_or_throw!(self.machine_st, self.get_char(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteGetChar => {
+                    Instruction::ExecuteGetChar => {
                         try_or_throw!(self.machine_st, self.get_char(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallGetNChars => {
+                    Instruction::CallGetNChars => {
                         try_or_throw!(self.machine_st, self.get_n_chars(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteGetNChars => {
+                    Instruction::ExecuteGetNChars => {
                         try_or_throw!(self.machine_st, self.get_n_chars(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallGetCode => {
+                    Instruction::CallGetCode => {
                         try_or_throw!(self.machine_st, self.get_code(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteGetCode => {
+                    Instruction::ExecuteGetCode => {
                         try_or_throw!(self.machine_st, self.get_code(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallGetSingleChar => {
+                    Instruction::CallGetSingleChar => {
                         try_or_throw!(self.machine_st, self.get_single_char(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteGetSingleChar => {
+                    Instruction::ExecuteGetSingleChar => {
                         try_or_throw!(self.machine_st, self.get_single_char(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallTruncateIfNoLiftedHeapGrowthDiff => {
+                    Instruction::CallTruncateIfNoLiftedHeapGrowthDiff => {
                         self.truncate_if_no_lifted_heap_growth_diff();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteTruncateIfNoLiftedHeapGrowthDiff => {
+                    Instruction::ExecuteTruncateIfNoLiftedHeapGrowthDiff => {
                         self.truncate_if_no_lifted_heap_growth_diff();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallTruncateIfNoLiftedHeapGrowth => {
+                    Instruction::CallTruncateIfNoLiftedHeapGrowth => {
                         self.truncate_if_no_lifted_heap_growth();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteTruncateIfNoLiftedHeapGrowth => {
+                    Instruction::ExecuteTruncateIfNoLiftedHeapGrowth => {
                         self.truncate_if_no_lifted_heap_growth();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallGetAttributedVariableList => {
+                    Instruction::CallGetAttributedVariableList => {
                         self.get_attributed_variable_list();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteGetAttributedVariableList => {
+                    Instruction::ExecuteGetAttributedVariableList => {
                         self.get_attributed_variable_list();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallGetAttrVarQueueDelimiter => {
+                    Instruction::CallGetAttrVarQueueDelimiter => {
                         self.get_attr_var_queue_delimiter();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteGetAttrVarQueueDelimiter => {
+                    Instruction::ExecuteGetAttrVarQueueDelimiter => {
                         self.get_attr_var_queue_delimiter();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallGetAttrVarQueueBeyond => {
+                    Instruction::CallGetAttrVarQueueBeyond => {
                         self.get_attr_var_queue_beyond();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteGetAttrVarQueueBeyond => {
+                    Instruction::ExecuteGetAttrVarQueueBeyond => {
                         self.get_attr_var_queue_beyond();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallGetBValue => {
+                    Instruction::CallGetBValue => {
                         self.get_b_value();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteGetBValue => {
+                    Instruction::ExecuteGetBValue => {
                         self.get_b_value();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallGetContinuationChunk => {
+                    Instruction::CallGetContinuationChunk => {
                         self.get_continuation_chunk();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteGetContinuationChunk => {
+                    Instruction::ExecuteGetContinuationChunk => {
                         self.get_continuation_chunk();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallLookupDBRef => {
+                    Instruction::CallLookupDBRef => {
                         self.lookup_db_ref();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteLookupDBRef => {
+                    Instruction::ExecuteLookupDBRef => {
                         self.lookup_db_ref();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallGetNextOpDBRef => {
+                    Instruction::CallGetNextOpDBRef => {
                         self.get_next_op_db_ref();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteGetNextOpDBRef => {
+                    Instruction::ExecuteGetNextOpDBRef => {
                         self.get_next_op_db_ref();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallIsPartialString => {
+                    Instruction::CallIsPartialString => {
                         self.is_partial_string();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteIsPartialString => {
+                    Instruction::ExecuteIsPartialString => {
                         self.is_partial_string();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallHalt | &Instruction::ExecuteHalt => {
+                    Instruction::CallHalt | Instruction::ExecuteHalt => {
                         return self.halt();
                     }
-                    &Instruction::CallGetLiftedHeapFromOffset => {
+                    Instruction::CallGetLiftedHeapFromOffset => {
                         self.get_lifted_heap_from_offset();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteGetLiftedHeapFromOffset => {
+                    Instruction::ExecuteGetLiftedHeapFromOffset => {
                         self.get_lifted_heap_from_offset();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallGetLiftedHeapFromOffsetDiff => {
+                    Instruction::CallGetLiftedHeapFromOffsetDiff => {
                         self.get_lifted_heap_from_offset_diff();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteGetLiftedHeapFromOffsetDiff => {
+                    Instruction::ExecuteGetLiftedHeapFromOffsetDiff => {
                         self.get_lifted_heap_from_offset_diff();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallGetSCCCleaner => {
+                    Instruction::CallGetSCCCleaner => {
                         self.get_scc_cleaner();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteGetSCCCleaner => {
+                    Instruction::ExecuteGetSCCCleaner => {
                         self.get_scc_cleaner();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallHeadIsDynamic => {
+                    Instruction::CallHeadIsDynamic => {
                         self.head_is_dynamic();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteHeadIsDynamic => {
+                    Instruction::ExecuteHeadIsDynamic => {
                         self.head_is_dynamic();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallInstallSCCCleaner => {
+                    Instruction::CallInstallSCCCleaner => {
                         self.install_scc_cleaner();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteInstallSCCCleaner => {
+                    Instruction::ExecuteInstallSCCCleaner => {
                         self.install_scc_cleaner();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallInstallInferenceCounter => {
+                    Instruction::CallInstallInferenceCounter => {
                         try_or_throw!(self.machine_st, self.install_inference_counter(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteInstallInferenceCounter => {
+                    Instruction::ExecuteInstallInferenceCounter => {
                         try_or_throw!(self.machine_st, self.install_inference_counter(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
                     &Instruction::CallInferenceCount => {
-                        let global_count = self.machine_st.cwil.global_count.clone();
+                        let global_count = self.machine_st.cwil.global_count;
                         self.inference_count(self.machine_st.registers[1], global_count);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
                     &Instruction::ExecuteInferenceCount => {
-                        let global_count = self.machine_st.cwil.global_count.clone();
+                        let global_count = self.machine_st.cwil.global_count;
                         self.inference_count(self.machine_st.registers[1], global_count);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallLiftedHeapLength => {
+                    Instruction::CallLiftedHeapLength => {
                         self.lifted_heap_length();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteLiftedHeapLength => {
+                    Instruction::ExecuteLiftedHeapLength => {
                         self.lifted_heap_length();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallLoadLibraryAsStream => {
+                    Instruction::CallLoadLibraryAsStream => {
                         try_or_throw!(self.machine_st, self.load_library_as_stream(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteLoadLibraryAsStream => {
+                    Instruction::ExecuteLoadLibraryAsStream => {
                         try_or_throw!(self.machine_st, self.load_library_as_stream(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallModuleExists => {
+                    Instruction::CallModuleExists => {
                         self.module_exists();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteModuleExists => {
+                    Instruction::ExecuteModuleExists => {
                         self.module_exists();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallNextEP => {
+                    Instruction::CallNextEP => {
                         self.next_ep();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteNextEP => {
+                    Instruction::ExecuteNextEP => {
                         self.next_ep();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallNoSuchPredicate => {
+                    Instruction::CallNoSuchPredicate => {
                         try_or_throw!(self.machine_st, self.no_such_predicate(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteNoSuchPredicate => {
+                    Instruction::ExecuteNoSuchPredicate => {
                         try_or_throw!(self.machine_st, self.no_such_predicate(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallNumberToChars => {
+                    Instruction::CallNumberToChars => {
                         self.number_to_chars();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteNumberToChars => {
+                    Instruction::ExecuteNumberToChars => {
                         self.number_to_chars();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallNumberToCodes => {
+                    Instruction::CallNumberToCodes => {
                         self.number_to_codes();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteNumberToCodes => {
+                    Instruction::ExecuteNumberToCodes => {
                         self.number_to_codes();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallOpDeclaration => {
+                    Instruction::CallOpDeclaration => {
                         try_or_throw!(self.machine_st, self.op_declaration(), continue);
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecuteOpDeclaration => {
+                    Instruction::ExecuteOpDeclaration => {
                         try_or_throw!(self.machine_st, self.op_declaration(), continue);
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallOpen => {
+                    Instruction::CallOpen => {
                         try_or_throw!(self.machine_st, self.open(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteOpen => {
+                    Instruction::ExecuteOpen => {
                         try_or_throw!(self.machine_st, self.open(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallSetStreamOptions => {
+                    Instruction::CallSetStreamOptions => {
                         try_or_throw!(self.machine_st, self.set_stream_options(), continue);
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecuteSetStreamOptions => {
+                    Instruction::ExecuteSetStreamOptions => {
                         try_or_throw!(self.machine_st, self.set_stream_options(), continue);
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallNextStream => {
+                    Instruction::CallNextStream => {
                         self.next_stream();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteNextStream => {
+                    Instruction::ExecuteNextStream => {
                         self.next_stream();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallPartialStringTail => {
+                    Instruction::CallPartialStringTail => {
                         self.partial_string_tail();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecutePartialStringTail => {
+                    Instruction::ExecutePartialStringTail => {
                         self.partial_string_tail();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallPeekByte => {
+                    Instruction::CallPeekByte => {
                         try_or_throw!(self.machine_st, self.peek_byte(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecutePeekByte => {
+                    Instruction::ExecutePeekByte => {
                         try_or_throw!(self.machine_st, self.peek_byte(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallPeekChar => {
+                    Instruction::CallPeekChar => {
                         try_or_throw!(self.machine_st, self.peek_char(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecutePeekChar => {
+                    Instruction::ExecutePeekChar => {
                         try_or_throw!(self.machine_st, self.peek_char(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallPeekCode => {
+                    Instruction::CallPeekCode => {
                         try_or_throw!(self.machine_st, self.peek_code(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecutePeekCode => {
+                    Instruction::ExecutePeekCode => {
                         try_or_throw!(self.machine_st, self.peek_code(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallPointsToContinuationResetMarker => {
+                    Instruction::CallPointsToContinuationResetMarker => {
                         self.points_to_continuation_reset_marker();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecutePointsToContinuationResetMarker => {
+                    Instruction::ExecutePointsToContinuationResetMarker => {
                         self.points_to_continuation_reset_marker();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallPutByte => {
+                    Instruction::CallPutByte => {
                         try_or_throw!(self.machine_st, self.put_byte(), continue);
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecutePutByte => {
+                    Instruction::ExecutePutByte => {
                         try_or_throw!(self.machine_st, self.put_byte(), continue);
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallPutChar => {
+                    Instruction::CallPutChar => {
                         try_or_throw!(self.machine_st, self.put_char(), continue);
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecutePutChar => {
+                    Instruction::ExecutePutChar => {
                         try_or_throw!(self.machine_st, self.put_char(), continue);
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallPutChars => {
+                    Instruction::CallPutChars => {
                         try_or_throw!(self.machine_st, self.put_chars(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecutePutChars => {
+                    Instruction::ExecutePutChars => {
                         try_or_throw!(self.machine_st, self.put_chars(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallPutCode => {
+                    Instruction::CallPutCode => {
                         try_or_throw!(self.machine_st, self.put_code(), continue);
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecutePutCode => {
+                    Instruction::ExecutePutCode => {
                         try_or_throw!(self.machine_st, self.put_code(), continue);
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallReadQueryTerm => {
+                    Instruction::CallReadQueryTerm => {
                         try_or_throw!(self.machine_st, self.read_query_term(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteReadQueryTerm => {
+                    Instruction::ExecuteReadQueryTerm => {
                         try_or_throw!(self.machine_st, self.read_query_term(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallReadTerm => {
+                    Instruction::CallReadTerm => {
                         try_or_throw!(self.machine_st, self.read_term(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteReadTerm => {
+                    Instruction::ExecuteReadTerm => {
                         try_or_throw!(self.machine_st, self.read_term(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallRedoAttrVarBinding => {
+                    Instruction::CallRedoAttrVarBinding => {
                         self.redo_attr_var_binding();
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecuteRedoAttrVarBinding => {
+                    Instruction::ExecuteRedoAttrVarBinding => {
                         self.redo_attr_var_binding();
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallRemoveCallPolicyCheck => {
+                    Instruction::CallRemoveCallPolicyCheck => {
                         self.remove_call_policy_check();
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecuteRemoveCallPolicyCheck => {
+                    Instruction::ExecuteRemoveCallPolicyCheck => {
                         self.remove_call_policy_check();
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallRemoveInferenceCounter => {
+                    Instruction::CallRemoveInferenceCounter => {
                         self.remove_inference_counter();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteRemoveInferenceCounter => {
+                    Instruction::ExecuteRemoveInferenceCounter => {
                         self.remove_inference_counter();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallResetContinuationMarker => {
+                    Instruction::CallResetContinuationMarker => {
                         self.reset_continuation_marker();
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecuteResetContinuationMarker => {
+                    Instruction::ExecuteResetContinuationMarker => {
                         self.reset_continuation_marker();
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallRestoreCutPolicy => {
+                    Instruction::CallRestoreCutPolicy => {
                         self.restore_cut_policy();
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecuteRestoreCutPolicy => {
+                    Instruction::ExecuteRestoreCutPolicy => {
                         self.restore_cut_policy();
                         self.machine_st.p = self.machine_st.cp;
                     }
@@ -4499,181 +4427,191 @@ impl Machine {
                             self.machine_st.cp = cp;
                         }
                     }
-                    &Instruction::CallSetInput => {
+                    Instruction::CallSetInput => {
                         try_or_throw!(self.machine_st, self.set_input(), continue);
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecuteSetInput => {
+                    Instruction::ExecuteSetInput => {
                         try_or_throw!(self.machine_st, self.set_input(), continue);
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallSetOutput => {
+                    Instruction::CallSetOutput => {
                         try_or_throw!(self.machine_st, self.set_output(), continue);
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecuteSetOutput => {
+                    Instruction::ExecuteSetOutput => {
                         try_or_throw!(self.machine_st, self.set_output(), continue);
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallStoreBacktrackableGlobalVar => {
+                    Instruction::CallStoreBacktrackableGlobalVar => {
                         self.store_backtrackable_global_var();
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecuteStoreBacktrackableGlobalVar => {
+                    Instruction::ExecuteStoreBacktrackableGlobalVar => {
                         self.store_backtrackable_global_var();
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallStoreGlobalVar => {
+                    Instruction::CallStoreGlobalVar => {
                         self.store_global_var();
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecuteStoreGlobalVar => {
+                    Instruction::ExecuteStoreGlobalVar => {
                         self.store_global_var();
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallStreamProperty => {
+                    Instruction::CallStreamProperty => {
                         try_or_throw!(self.machine_st, self.stream_property(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteStreamProperty => {
+                    Instruction::ExecuteStreamProperty => {
                         try_or_throw!(self.machine_st, self.stream_property(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallSetStreamPosition => {
+                    Instruction::CallSetStreamPosition => {
                         try_or_throw!(self.machine_st, self.set_stream_position(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteSetStreamPosition => {
+                    Instruction::ExecuteSetStreamPosition => {
                         try_or_throw!(self.machine_st, self.set_stream_position(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallInferenceLevel => {
+                    Instruction::CallInferenceLevel => {
                         self.inference_level();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteInferenceLevel => {
+                    Instruction::ExecuteInferenceLevel => {
                         self.inference_level();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallCleanUpBlock => {
+                    Instruction::CallCleanUpBlock => {
                         self.clean_up_block();
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecuteCleanUpBlock => {
+                    Instruction::ExecuteCleanUpBlock => {
                         self.clean_up_block();
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallFail | &Instruction::ExecuteFail => {
+                    Instruction::CallFail | Instruction::ExecuteFail => {
                         self.machine_st.backtrack();
                     }
-                    &Instruction::CallGetBall => {
+                    Instruction::CallGetBall => {
                         self.get_ball();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteGetBall => {
+                    Instruction::ExecuteGetBall => {
                         self.get_ball();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallGetCurrentBlock => {
+                    Instruction::CallGetCurrentBlock => {
                         self.get_current_block();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteGetCurrentBlock => {
+                    Instruction::ExecuteGetCurrentBlock => {
                         self.get_current_block();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallGetCurrentSCCBlock => {
+                    Instruction::CallGetCurrentSCCBlock => {
                         self.get_current_scc_block();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteGetCurrentSCCBlock => {
+                    Instruction::ExecuteGetCurrentSCCBlock => {
                         self.get_current_scc_block();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallGetCutPoint => {
+                    Instruction::CallGetCutPoint => {
                         self.get_cut_point();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteGetCutPoint => {
+                    Instruction::ExecuteGetCutPoint => {
                         self.get_cut_point();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallGetDoubleQuotes => {
+                    Instruction::CallGetDoubleQuotes => {
                         self.get_double_quotes();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteGetDoubleQuotes => {
+                    Instruction::ExecuteGetDoubleQuotes => {
                         self.get_double_quotes();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallGetUnknown => {
+                    Instruction::CallGetUnknown => {
                         self.get_unknown();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteGetUnknown => {
+                    Instruction::ExecuteGetUnknown => {
                         self.get_unknown();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallInstallNewBlock => {
+                    Instruction::CallInstallNewBlock => {
                         self.machine_st
                             .install_new_block(self.machine_st.registers[1]);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteInstallNewBlock => {
+                    Instruction::ExecuteInstallNewBlock => {
                         self.machine_st
                             .install_new_block(self.machine_st.registers[1]);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallRandomInteger => {
+                    Instruction::CallRandomInteger => {
                         self.random_integer();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteRandomInteger => {
+                    Instruction::ExecuteRandomInteger => {
                         self.random_integer();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallMaybe => {
+                    Instruction::CallMaybe => {
                         self.maybe();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteMaybe => {
+                    Instruction::ExecuteMaybe => {
                         self.maybe();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallCpuNow => {
+                    Instruction::CallCpuNow => {
                         self.cpu_now();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteCpuNow => {
+                    Instruction::ExecuteCpuNow => {
                         self.cpu_now();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallDeterministicLengthRundown => {
+                    Instruction::CallDeterministicLengthRundown => {
                         try_or_throw!(self.machine_st, self.det_length_rundown(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteDeterministicLengthRundown => {
+                    Instruction::ExecuteDeterministicLengthRundown => {
                         try_or_throw!(self.machine_st, self.det_length_rundown(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallHttpOpen => {
+                    Instruction::CallHttpOpen => {
                         #[cfg(feature = "http")]
                         try_or_throw!(self.machine_st, self.http_open(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteHttpOpen => {
+                    Instruction::ExecuteHttpOpen => {
                         #[cfg(feature = "http")]
                         try_or_throw!(self.machine_st, self.http_open(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallHttpListen => {
+                    Instruction::CallHttpListen => {
                         #[cfg(feature = "http")]
                         try_or_throw!(self.machine_st, self.http_listen(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteHttpListen => {
+                    Instruction::ExecuteHttpListen => {
                         #[cfg(feature = "http")]
                         try_or_throw!(self.machine_st, self.http_listen(), continue);
+                        step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
+                    }
+                    &Instruction::CallHttpListenStop => {
+                        #[cfg(feature = "http")]
+                        try_or_throw!(self.machine_st, self.http_listen_stop(), continue);
+                        step_or_fail!(self.machine_st, self.machine_st.p += 1);
+                    }
+                    &Instruction::ExecuteHttpListenStop => {
+                        #[cfg(feature = "http")]
+                        try_or_throw!(self.machine_st, self.http_listen_stop(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
                     &Instruction::CallHttpAccept => {
@@ -4681,166 +4619,166 @@ impl Machine {
                         try_or_throw!(self.machine_st, self.http_accept(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteHttpAccept => {
+                    Instruction::ExecuteHttpAccept => {
                         #[cfg(feature = "http")]
                         try_or_throw!(self.machine_st, self.http_accept(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallHttpAnswer => {
+                    Instruction::CallHttpAnswer => {
                         #[cfg(feature = "http")]
                         try_or_throw!(self.machine_st, self.http_answer(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteHttpAnswer => {
+                    Instruction::ExecuteHttpAnswer => {
                         #[cfg(feature = "http")]
                         try_or_throw!(self.machine_st, self.http_answer(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallLoadForeignLib => {
+                    Instruction::CallLoadForeignLib => {
                         try_or_throw!(self.machine_st, self.load_foreign_lib(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteLoadForeignLib => {
+                    Instruction::ExecuteLoadForeignLib => {
                         try_or_throw!(self.machine_st, self.load_foreign_lib(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallForeignCall => {
+                    Instruction::CallForeignCall => {
                         try_or_throw!(self.machine_st, self.foreign_call(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteForeignCall => {
+                    Instruction::ExecuteForeignCall => {
                         try_or_throw!(self.machine_st, self.foreign_call(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallDefineForeignStruct => {
+                    Instruction::CallDefineForeignStruct => {
                         try_or_throw!(self.machine_st, self.define_foreign_struct(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteDefineForeignStruct => {
+                    Instruction::ExecuteDefineForeignStruct => {
                         try_or_throw!(self.machine_st, self.define_foreign_struct(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallFfiAllocate => {
+                    Instruction::CallFfiAllocate => {
                         try_or_throw!(self.machine_st, self.ffi_allocate(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteFfiAllocate => {
+                    Instruction::ExecuteFfiAllocate => {
                         try_or_throw!(self.machine_st, self.ffi_allocate(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallFfiReadPtr => {
+                    Instruction::CallFfiReadPtr => {
                         try_or_throw!(self.machine_st, self.ffi_read_ptr(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteFfiReadPtr => {
+                    Instruction::ExecuteFfiReadPtr => {
                         try_or_throw!(self.machine_st, self.ffi_read_ptr(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallFfiDeallocate => {
+                    Instruction::CallFfiDeallocate => {
                         try_or_throw!(self.machine_st, self.ffi_deallocate(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteFfiDeallocate => {
+                    Instruction::ExecuteFfiDeallocate => {
                         try_or_throw!(self.machine_st, self.ffi_deallocate(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallJsEval => {
+                    Instruction::CallJsEval => {
                         try_or_throw!(self.machine_st, self.js_eval(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteJsEval => {
+                    Instruction::ExecuteJsEval => {
                         try_or_throw!(self.machine_st, self.js_eval(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallArgv => {
+                    Instruction::CallArgv => {
                         try_or_throw!(self.machine_st, self.argv(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteArgv => {
+                    Instruction::ExecuteArgv => {
                         try_or_throw!(self.machine_st, self.argv(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallCurrentTime => {
+                    Instruction::CallCurrentTime => {
                         self.current_time();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteCurrentTime => {
+                    Instruction::ExecuteCurrentTime => {
                         self.current_time();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallQuotedToken => {
+                    Instruction::CallQuotedToken => {
                         self.quoted_token();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteQuotedToken => {
+                    Instruction::ExecuteQuotedToken => {
                         self.quoted_token();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallReadFromChars => {
+                    Instruction::CallReadFromChars => {
                         try_or_throw!(self.machine_st, self.read_from_chars(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteReadFromChars => {
+                    Instruction::ExecuteReadFromChars => {
                         try_or_throw!(self.machine_st, self.read_from_chars(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallReadTermFromChars => {
+                    Instruction::CallReadTermFromChars => {
                         try_or_throw!(self.machine_st, self.read_term_from_chars(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteReadTermFromChars => {
+                    Instruction::ExecuteReadTermFromChars => {
                         try_or_throw!(self.machine_st, self.read_term_from_chars(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallResetBlock => {
+                    Instruction::CallResetBlock => {
                         self.reset_block();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteResetBlock => {
+                    Instruction::ExecuteResetBlock => {
                         self.reset_block();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallResetSCCBlock => {
+                    Instruction::CallResetSCCBlock => {
                         self.reset_scc_block();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteResetSCCBlock => {
+                    Instruction::ExecuteResetSCCBlock => {
                         self.reset_scc_block();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallReturnFromVerifyAttr
-                    | &Instruction::ExecuteReturnFromVerifyAttr => {
+                    Instruction::CallReturnFromVerifyAttr
+                    | Instruction::ExecuteReturnFromVerifyAttr => {
                         self.return_from_verify_attr();
                     }
-                    &Instruction::CallSetBall => {
+                    Instruction::CallSetBall => {
                         self.set_ball();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteSetBall => {
+                    Instruction::ExecuteSetBall => {
                         self.set_ball();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallPushBallStack => {
+                    Instruction::CallPushBallStack => {
                         self.push_ball_stack();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecutePushBallStack => {
+                    Instruction::ExecutePushBallStack => {
                         self.push_ball_stack();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallPopBallStack => {
+                    Instruction::CallPopBallStack => {
                         self.pop_ball_stack();
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecutePopBallStack => {
+                    Instruction::ExecutePopBallStack => {
                         self.pop_ball_stack();
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallPopFromBallStack => {
+                    Instruction::CallPopFromBallStack => {
                         self.pop_from_ball_stack();
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecutePopFromBallStack => {
+                    Instruction::ExecutePopFromBallStack => {
                         self.pop_from_ball_stack();
                         self.machine_st.p = self.machine_st.cp;
                     }
@@ -4852,571 +4790,571 @@ impl Machine {
                         self.set_cut_point_by_default(r);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallSetDoubleQuotes => {
+                    Instruction::CallSetDoubleQuotes => {
                         self.set_double_quotes();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteSetDoubleQuotes => {
+                    Instruction::ExecuteSetDoubleQuotes => {
                         self.set_double_quotes();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallSetUnknown => {
+                    Instruction::CallSetUnknown => {
                         self.set_unknown();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteSetUnknown => {
+                    Instruction::ExecuteSetUnknown => {
                         self.set_unknown();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallSetSeed => {
+                    Instruction::CallSetSeed => {
                         self.set_seed();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteSetSeed => {
+                    Instruction::ExecuteSetSeed => {
                         self.set_seed();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallSkipMaxList => {
+                    Instruction::CallSkipMaxList => {
                         try_or_throw!(self.machine_st, self.machine_st.skip_max_list(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteSkipMaxList => {
+                    Instruction::ExecuteSkipMaxList => {
                         try_or_throw!(self.machine_st, self.machine_st.skip_max_list(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallSleep => {
-                        self.sleep();
+                    Instruction::CallSleep => {
+                        try_or_throw!(self.machine_st, self.sleep(), continue);
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecuteSleep => {
-                        self.sleep();
+                    Instruction::ExecuteSleep => {
+                        try_or_throw!(self.machine_st, self.sleep(), continue);
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallSocketClientOpen => {
+                    Instruction::CallSocketClientOpen => {
                         try_or_throw!(self.machine_st, self.socket_client_open(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteSocketClientOpen => {
+                    Instruction::ExecuteSocketClientOpen => {
                         try_or_throw!(self.machine_st, self.socket_client_open(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallSocketServerOpen => {
+                    Instruction::CallSocketServerOpen => {
                         try_or_throw!(self.machine_st, self.socket_server_open(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteSocketServerOpen => {
+                    Instruction::ExecuteSocketServerOpen => {
                         try_or_throw!(self.machine_st, self.socket_server_open(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallSocketServerAccept => {
+                    Instruction::CallSocketServerAccept => {
                         try_or_throw!(self.machine_st, self.socket_server_accept(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteSocketServerAccept => {
+                    Instruction::ExecuteSocketServerAccept => {
                         try_or_throw!(self.machine_st, self.socket_server_accept(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallSocketServerClose => {
+                    Instruction::CallSocketServerClose => {
                         try_or_throw!(self.machine_st, self.socket_server_close(), continue);
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecuteSocketServerClose => {
+                    Instruction::ExecuteSocketServerClose => {
                         try_or_throw!(self.machine_st, self.socket_server_close(), continue);
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallTLSAcceptClient => {
+                    Instruction::CallTLSAcceptClient => {
                         #[cfg(feature = "tls")]
                         try_or_throw!(self.machine_st, self.tls_accept_client(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteTLSAcceptClient => {
+                    Instruction::ExecuteTLSAcceptClient => {
                         #[cfg(feature = "tls")]
                         try_or_throw!(self.machine_st, self.tls_accept_client(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallTLSClientConnect => {
+                    Instruction::CallTLSClientConnect => {
                         #[cfg(feature = "tls")]
                         try_or_throw!(self.machine_st, self.tls_client_connect(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteTLSClientConnect => {
+                    Instruction::ExecuteTLSClientConnect => {
                         #[cfg(feature = "tls")]
                         try_or_throw!(self.machine_st, self.tls_client_connect(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallSucceed => {
+                    Instruction::CallSucceed => {
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecuteSucceed => {
+                    Instruction::ExecuteSucceed => {
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallTermAttributedVariables => {
+                    Instruction::CallTermAttributedVariables => {
                         self.term_attributed_variables();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteTermAttributedVariables => {
+                    Instruction::ExecuteTermAttributedVariables => {
                         self.term_attributed_variables();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallTermVariables => {
+                    Instruction::CallTermVariables => {
                         self.term_variables();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteTermVariables => {
+                    Instruction::ExecuteTermVariables => {
                         self.term_variables();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallTermVariablesUnderMaxDepth => {
+                    Instruction::CallTermVariablesUnderMaxDepth => {
                         self.term_variables_under_max_depth();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteTermVariablesUnderMaxDepth => {
+                    Instruction::ExecuteTermVariablesUnderMaxDepth => {
                         self.term_variables_under_max_depth();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallTruncateLiftedHeapTo => {
+                    Instruction::CallTruncateLiftedHeapTo => {
                         self.truncate_lifted_heap_to();
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecuteTruncateLiftedHeapTo => {
+                    Instruction::ExecuteTruncateLiftedHeapTo => {
                         self.truncate_lifted_heap_to();
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallUnifyWithOccursCheck => {
+                    Instruction::CallUnifyWithOccursCheck => {
                         self.unify_with_occurs_check();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteUnifyWithOccursCheck => {
+                    Instruction::ExecuteUnifyWithOccursCheck => {
                         self.unify_with_occurs_check();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallUnwindEnvironments => {
+                    Instruction::CallUnwindEnvironments => {
                         if !self.unwind_environments() {
                             self.machine_st.p += 1;
                         }
                     }
-                    &Instruction::ExecuteUnwindEnvironments => {
+                    Instruction::ExecuteUnwindEnvironments => {
                         if !self.unwind_environments() {
                             self.machine_st.p = self.machine_st.cp;
                         }
                     }
-                    &Instruction::CallUnwindStack | &Instruction::ExecuteUnwindStack => {
+                    Instruction::CallUnwindStack | Instruction::ExecuteUnwindStack => {
                         self.machine_st.unwind_stack();
                         self.machine_st.backtrack();
                     }
-                    &Instruction::CallWAMInstructions => {
+                    Instruction::CallWAMInstructions => {
                         try_or_throw!(self.machine_st, self.wam_instructions(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteWAMInstructions => {
+                    Instruction::ExecuteWAMInstructions => {
                         try_or_throw!(self.machine_st, self.wam_instructions(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallInlinedInstructions => {
+                    Instruction::CallInlinedInstructions => {
                         self.inlined_instructions();
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecuteInlinedInstructions => {
+                    Instruction::ExecuteInlinedInstructions => {
                         self.inlined_instructions();
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallWriteTerm => {
+                    Instruction::CallWriteTerm => {
                         try_or_throw!(self.machine_st, self.write_term(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteWriteTerm => {
+                    Instruction::ExecuteWriteTerm => {
                         try_or_throw!(self.machine_st, self.write_term(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallWriteTermToChars => {
+                    Instruction::CallWriteTermToChars => {
                         try_or_throw!(self.machine_st, self.write_term_to_chars(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteWriteTermToChars => {
+                    Instruction::ExecuteWriteTermToChars => {
                         try_or_throw!(self.machine_st, self.write_term_to_chars(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallScryerPrologVersion => {
+                    Instruction::CallScryerPrologVersion => {
                         self.scryer_prolog_version();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteScryerPrologVersion => {
+                    Instruction::ExecuteScryerPrologVersion => {
                         self.scryer_prolog_version();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallCryptoRandomByte => {
+                    Instruction::CallCryptoRandomByte => {
                         self.crypto_random_byte();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteCryptoRandomByte => {
+                    Instruction::ExecuteCryptoRandomByte => {
                         self.crypto_random_byte();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallCryptoDataHash => {
+                    Instruction::CallCryptoDataHash => {
                         self.crypto_data_hash();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteCryptoDataHash => {
+                    Instruction::ExecuteCryptoDataHash => {
                         self.crypto_data_hash();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallCryptoHMAC => {
+                    Instruction::CallCryptoHMAC => {
                         self.crypto_hmac();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteCryptoHMAC => {
+                    Instruction::ExecuteCryptoHMAC => {
                         self.crypto_hmac();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallCryptoDataHKDF => {
+                    Instruction::CallCryptoDataHKDF => {
                         self.crypto_data_hkdf();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteCryptoDataHKDF => {
+                    Instruction::ExecuteCryptoDataHKDF => {
                         self.crypto_data_hkdf();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallCryptoPasswordHash => {
+                    Instruction::CallCryptoPasswordHash => {
                         self.crypto_password_hash();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteCryptoPasswordHash => {
+                    Instruction::ExecuteCryptoPasswordHash => {
                         self.crypto_password_hash();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
                     #[cfg(feature = "crypto-full")]
-                    &Instruction::CallCryptoDataEncrypt => {
+                    Instruction::CallCryptoDataEncrypt => {
                         self.crypto_data_encrypt();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
                     #[cfg(feature = "crypto-full")]
-                    &Instruction::ExecuteCryptoDataEncrypt => {
+                    Instruction::ExecuteCryptoDataEncrypt => {
                         self.crypto_data_encrypt();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
                     #[cfg(feature = "crypto-full")]
-                    &Instruction::CallCryptoDataDecrypt => {
+                    Instruction::CallCryptoDataDecrypt => {
                         self.crypto_data_decrypt();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
                     #[cfg(feature = "crypto-full")]
-                    &Instruction::ExecuteCryptoDataDecrypt => {
+                    Instruction::ExecuteCryptoDataDecrypt => {
                         self.crypto_data_decrypt();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallBeta => {
+                    Instruction::CallBeta => {
                         self.beta();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteBeta => {
+                    Instruction::ExecuteBeta => {
                         self.beta();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallBetaI => {
+                    Instruction::CallBetaI => {
                         self.betai();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteBetaI => {
+                    Instruction::ExecuteBetaI => {
                         self.betai();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallInvBetaI => {
+                    Instruction::CallInvBetaI => {
                         self.invbetai();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteInvBetaI => {
+                    Instruction::ExecuteInvBetaI => {
                         self.invbetai();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallGamma => {
+                    Instruction::CallGamma => {
                         self.gamma();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteGamma => {
+                    Instruction::ExecuteGamma => {
                         self.gamma();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallLnGamma => {
+                    Instruction::CallLnGamma => {
                         self.ln_gamma();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteLnGamma => {
+                    Instruction::ExecuteLnGamma => {
                         self.ln_gamma();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallGammP => {
+                    Instruction::CallGammP => {
                         self.gammp();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteGammP => {
+                    Instruction::ExecuteGammP => {
                         self.gammp();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallInvGammP => {
+                    Instruction::CallInvGammP => {
                         self.invgammp();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteInvGammP => {
+                    Instruction::ExecuteInvGammP => {
                         self.invgammp();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallGammQ => {
+                    Instruction::CallGammQ => {
                         self.gammq();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteGammQ => {
+                    Instruction::ExecuteGammQ => {
                         self.gammq();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallErf => {
+                    Instruction::CallErf => {
                         self.erf();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteErf => {
+                    Instruction::ExecuteErf => {
                         self.erf();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallErfc => {
+                    Instruction::CallErfc => {
                         self.erfc();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteErfc => {
+                    Instruction::ExecuteErfc => {
                         self.erfc();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallInvErf => {
+                    Instruction::CallInvErf => {
                         self.inverf();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteInvErf => {
+                    Instruction::ExecuteInvErf => {
                         self.inverf();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallInvErfc => {
+                    Instruction::CallInvErfc => {
                         self.inverfc();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteInvErfc => {
+                    Instruction::ExecuteInvErfc => {
                         self.inverfc();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallCryptoCurveScalarMult => {
+                    Instruction::CallCryptoCurveScalarMult => {
                         self.crypto_curve_scalar_mult();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteCryptoCurveScalarMult => {
+                    Instruction::ExecuteCryptoCurveScalarMult => {
                         self.crypto_curve_scalar_mult();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallEd25519SignRaw => {
+                    Instruction::CallEd25519SignRaw => {
                         self.ed25519_sign_raw();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteEd25519SignRaw => {
+                    Instruction::ExecuteEd25519SignRaw => {
                         self.ed25519_sign_raw();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallEd25519VerifyRaw => {
+                    Instruction::CallEd25519VerifyRaw => {
                         self.ed25519_verify_raw();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteEd25519VerifyRaw => {
+                    Instruction::ExecuteEd25519VerifyRaw => {
                         self.ed25519_verify_raw();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallEd25519SeedToPublicKey => {
+                    Instruction::CallEd25519SeedToPublicKey => {
                         self.ed25519_seed_to_public_key();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteEd25519SeedToPublicKey => {
+                    Instruction::ExecuteEd25519SeedToPublicKey => {
                         self.ed25519_seed_to_public_key();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallCurve25519ScalarMult => {
+                    Instruction::CallCurve25519ScalarMult => {
                         self.curve25519_scalar_mult();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteCurve25519ScalarMult => {
+                    Instruction::ExecuteCurve25519ScalarMult => {
                         self.curve25519_scalar_mult();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallFirstNonOctet => {
+                    Instruction::CallFirstNonOctet => {
                         self.first_non_octet();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteFirstNonOctet => {
+                    Instruction::ExecuteFirstNonOctet => {
                         self.first_non_octet();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallLoadHTML => {
+                    Instruction::CallLoadHTML => {
                         backtrack_on_resource_error!(self.machine_st, self.load_html(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteLoadHTML => {
+                    Instruction::ExecuteLoadHTML => {
                         backtrack_on_resource_error!(self.machine_st, self.load_html(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallLoadXML => {
+                    Instruction::CallLoadXML => {
                         backtrack_on_resource_error!(self.machine_st, self.load_xml(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteLoadXML => {
+                    Instruction::ExecuteLoadXML => {
                         backtrack_on_resource_error!(self.machine_st, self.load_xml(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallGetEnv => {
+                    Instruction::CallGetEnv => {
                         self.get_env();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteGetEnv => {
+                    Instruction::ExecuteGetEnv => {
                         self.get_env();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallSetEnv => {
+                    Instruction::CallSetEnv => {
                         self.set_env();
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecuteSetEnv => {
+                    Instruction::ExecuteSetEnv => {
                         self.set_env();
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallUnsetEnv => {
+                    Instruction::CallUnsetEnv => {
                         self.unset_env();
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecuteUnsetEnv => {
+                    Instruction::ExecuteUnsetEnv => {
                         self.unset_env();
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallShell => {
+                    Instruction::CallShell => {
                         self.shell();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteShell => {
+                    Instruction::ExecuteShell => {
                         self.shell();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallProcessCreate => {
+                    Instruction::CallProcessCreate => {
                         try_or_throw!(self.machine_st, self.process_create(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteProcessCreate => {
+                    Instruction::ExecuteProcessCreate => {
                         try_or_throw!(self.machine_st, self.process_create(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallProcessId => {
+                    Instruction::CallProcessId => {
                         try_or_throw!(self.machine_st, self.process_id(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteProcessId => {
+                    Instruction::ExecuteProcessId => {
                         try_or_throw!(self.machine_st, self.process_id(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallProcessWait => {
+                    Instruction::CallProcessWait => {
                         try_or_throw!(self.machine_st, self.process_wait(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteProcessWait => {
+                    Instruction::ExecuteProcessWait => {
                         try_or_throw!(self.machine_st, self.process_wait(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallProcessKill => {
+                    Instruction::CallProcessKill => {
                         try_or_throw!(self.machine_st, self.process_kill(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteProcessKill => {
+                    Instruction::ExecuteProcessKill => {
                         try_or_throw!(self.machine_st, self.process_kill(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallProcessRelease => {
+                    Instruction::CallProcessRelease => {
                         try_or_throw!(self.machine_st, self.process_release(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteProcessRelease => {
+                    Instruction::ExecuteProcessRelease => {
                         try_or_throw!(self.machine_st, self.process_release(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallPid => {
+                    Instruction::CallPid => {
                         self.pid();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecutePid => {
+                    Instruction::ExecutePid => {
                         self.pid();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallCharsBase64 => {
+                    Instruction::CallCharsBase64 => {
                         try_or_throw!(self.machine_st, self.chars_base64(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteCharsBase64 => {
+                    Instruction::ExecuteCharsBase64 => {
                         try_or_throw!(self.machine_st, self.chars_base64(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallDevourWhitespace => {
+                    Instruction::CallDevourWhitespace => {
                         try_or_throw!(self.machine_st, self.devour_whitespace(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteDevourWhitespace => {
+                    Instruction::ExecuteDevourWhitespace => {
                         try_or_throw!(self.machine_st, self.devour_whitespace(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallIsSTOEnabled => {
+                    Instruction::CallIsSTOEnabled => {
                         self.is_sto_enabled();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteIsSTOEnabled => {
+                    Instruction::ExecuteIsSTOEnabled => {
                         self.is_sto_enabled();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallSetSTOAsUnify => {
+                    Instruction::CallSetSTOAsUnify => {
                         self.set_sto_as_unify();
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecuteSetSTOAsUnify => {
+                    Instruction::ExecuteSetSTOAsUnify => {
                         self.set_sto_as_unify();
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallSetNSTOAsUnify => {
+                    Instruction::CallSetNSTOAsUnify => {
                         self.set_nsto_as_unify();
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecuteSetNSTOAsUnify => {
+                    Instruction::ExecuteSetNSTOAsUnify => {
                         self.set_nsto_as_unify();
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallSetSTOWithErrorAsUnify => {
+                    Instruction::CallSetSTOWithErrorAsUnify => {
                         self.set_sto_with_error_as_unify();
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecuteSetSTOWithErrorAsUnify => {
+                    Instruction::ExecuteSetSTOWithErrorAsUnify => {
                         self.set_sto_with_error_as_unify();
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallHomeDirectory => {
+                    Instruction::CallHomeDirectory => {
                         self.home_directory();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteHomeDirectory => {
+                    Instruction::ExecuteHomeDirectory => {
                         self.home_directory();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallDebugHook => {
+                    Instruction::CallDebugHook => {
                         self.debug_hook();
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecuteDebugHook => {
+                    Instruction::ExecuteDebugHook => {
                         self.debug_hook();
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallPopCount => {
+                    Instruction::CallPopCount => {
                         self.pop_count();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecutePopCount => {
+                    Instruction::ExecutePopCount => {
                         self.pop_count();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallAddDiscontiguousPredicate => {
+                    Instruction::CallAddDiscontiguousPredicate => {
                         try_or_throw!(
                             self.machine_st,
                             self.add_discontiguous_predicate(),
@@ -5424,7 +5362,7 @@ impl Machine {
                         );
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecuteAddDiscontiguousPredicate => {
+                    Instruction::ExecuteAddDiscontiguousPredicate => {
                         try_or_throw!(
                             self.machine_st,
                             self.add_discontiguous_predicate(),
@@ -5432,39 +5370,39 @@ impl Machine {
                         );
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallAddDynamicPredicate => {
+                    Instruction::CallAddDynamicPredicate => {
                         try_or_throw!(self.machine_st, self.add_dynamic_predicate(), continue);
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecuteAddDynamicPredicate => {
+                    Instruction::ExecuteAddDynamicPredicate => {
                         try_or_throw!(self.machine_st, self.add_dynamic_predicate(), continue);
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallAddMultifilePredicate => {
+                    Instruction::CallAddMultifilePredicate => {
                         try_or_throw!(self.machine_st, self.add_multifile_predicate(), continue);
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecuteAddMultifilePredicate => {
+                    Instruction::ExecuteAddMultifilePredicate => {
                         try_or_throw!(self.machine_st, self.add_multifile_predicate(), continue);
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallAddGoalExpansionClause => {
+                    Instruction::CallAddGoalExpansionClause => {
                         try_or_throw!(self.machine_st, self.add_goal_expansion_clause(), continue);
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecuteAddGoalExpansionClause => {
+                    Instruction::ExecuteAddGoalExpansionClause => {
                         try_or_throw!(self.machine_st, self.add_goal_expansion_clause(), continue);
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallAddTermExpansionClause => {
+                    Instruction::CallAddTermExpansionClause => {
                         try_or_throw!(self.machine_st, self.add_term_expansion_clause(), continue);
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecuteAddTermExpansionClause => {
+                    Instruction::ExecuteAddTermExpansionClause => {
                         try_or_throw!(self.machine_st, self.add_term_expansion_clause(), continue);
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallAddInSituFilenameModule => {
+                    Instruction::CallAddInSituFilenameModule => {
                         try_or_throw!(
                             self.machine_st,
                             self.add_in_situ_filename_module(),
@@ -5472,7 +5410,7 @@ impl Machine {
                         );
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecuteAddInSituFilenameModule => {
+                    Instruction::ExecuteAddInSituFilenameModule => {
                         try_or_throw!(
                             self.machine_st,
                             self.add_in_situ_filename_module(),
@@ -5480,127 +5418,127 @@ impl Machine {
                         );
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallClauseToEvacuable => {
+                    Instruction::CallClauseToEvacuable => {
                         try_or_throw!(self.machine_st, self.clause_to_evacuable(), continue);
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecuteClauseToEvacuable => {
+                    Instruction::ExecuteClauseToEvacuable => {
                         try_or_throw!(self.machine_st, self.clause_to_evacuable(), continue);
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallScopedClauseToEvacuable => {
+                    Instruction::CallScopedClauseToEvacuable => {
                         try_or_throw!(self.machine_st, self.scoped_clause_to_evacuable(), continue);
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecuteScopedClauseToEvacuable => {
+                    Instruction::ExecuteScopedClauseToEvacuable => {
                         try_or_throw!(self.machine_st, self.scoped_clause_to_evacuable(), continue);
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallConcludeLoad => {
+                    Instruction::CallConcludeLoad => {
                         try_or_throw!(self.machine_st, self.conclude_load(), continue);
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecuteConcludeLoad => {
+                    Instruction::ExecuteConcludeLoad => {
                         try_or_throw!(self.machine_st, self.conclude_load(), continue);
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallDeclareModule => {
+                    Instruction::CallDeclareModule => {
                         try_or_throw!(self.machine_st, self.declare_module(), continue);
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecuteDeclareModule => {
+                    Instruction::ExecuteDeclareModule => {
                         try_or_throw!(self.machine_st, self.declare_module(), continue);
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallLoadCompiledLibrary => {
+                    Instruction::CallLoadCompiledLibrary => {
                         try_or_throw!(self.machine_st, self.load_compiled_library(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteLoadCompiledLibrary => {
+                    Instruction::ExecuteLoadCompiledLibrary => {
                         try_or_throw!(self.machine_st, self.load_compiled_library(), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallLoadContextSource => {
+                    Instruction::CallLoadContextSource => {
                         self.load_context_source();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteLoadContextSource => {
+                    Instruction::ExecuteLoadContextSource => {
                         self.load_context_source();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallLoadContextFile => {
+                    Instruction::CallLoadContextFile => {
                         self.load_context_file();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteLoadContextFile => {
+                    Instruction::ExecuteLoadContextFile => {
                         self.load_context_file();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallLoadContextDirectory => {
+                    Instruction::CallLoadContextDirectory => {
                         self.load_context_directory();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteLoadContextDirectory => {
+                    Instruction::ExecuteLoadContextDirectory => {
                         self.load_context_directory();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallLoadContextModule => {
+                    Instruction::CallLoadContextModule => {
                         self.load_context_module(self.deref_register(1));
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteLoadContextModule => {
+                    Instruction::ExecuteLoadContextModule => {
                         self.load_context_module(self.deref_register(1));
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallLoadContextStream => {
+                    Instruction::CallLoadContextStream => {
                         self.load_context_stream();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteLoadContextStream => {
+                    Instruction::ExecuteLoadContextStream => {
                         self.load_context_stream();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallPopLoadContext => {
+                    Instruction::CallPopLoadContext => {
                         self.pop_load_context();
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecutePopLoadContext => {
+                    Instruction::ExecutePopLoadContext => {
                         self.pop_load_context();
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallPopLoadStatePayload => {
+                    Instruction::CallPopLoadStatePayload => {
                         self.pop_load_state_payload();
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecutePopLoadStatePayload => {
+                    Instruction::ExecutePopLoadStatePayload => {
                         self.pop_load_state_payload();
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallPushLoadContext => {
+                    Instruction::CallPushLoadContext => {
                         try_or_throw!(self.machine_st, self.push_load_context(), continue);
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecutePushLoadContext => {
+                    Instruction::ExecutePushLoadContext => {
                         try_or_throw!(self.machine_st, self.push_load_context(), continue);
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallPushLoadStatePayload => {
+                    Instruction::CallPushLoadStatePayload => {
                         self.push_load_state_payload();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecutePushLoadStatePayload => {
+                    Instruction::ExecutePushLoadStatePayload => {
                         self.push_load_state_payload();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallUseModule => {
+                    Instruction::CallUseModule => {
                         try_or_throw!(self.machine_st, self.use_module(), continue);
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecuteUseModule => {
+                    Instruction::ExecuteUseModule => {
                         try_or_throw!(self.machine_st, self.use_module(), continue);
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallBuiltInProperty => {
+                    Instruction::CallBuiltInProperty => {
                         let key = self.machine_st.read_predicate_key(
                             self.machine_st.registers[1],
                             self.machine_st.registers[2],
@@ -5609,7 +5547,7 @@ impl Machine {
                         self.machine_st.fail = !self.indices.builtin_property(key);
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteBuiltInProperty => {
+                    Instruction::ExecuteBuiltInProperty => {
                         let key = self.machine_st.read_predicate_key(
                             self.machine_st.registers[1],
                             self.machine_st.registers[2],
@@ -5618,47 +5556,55 @@ impl Machine {
                         self.machine_st.fail = !self.indices.builtin_property(key);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallMetaPredicateProperty => {
+                    Instruction::CallMetaPredicateProperty => {
                         self.meta_predicate_property();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteMetaPredicateProperty => {
+                    Instruction::ExecuteMetaPredicateProperty => {
                         self.meta_predicate_property();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallMultifileProperty => {
+                    Instruction::CallIndexingProperty => {
+                        self.indexing_property();
+                        step_or_fail!(self.machine_st, self.machine_st.p += 1);
+                    }
+                    Instruction::ExecuteIndexingProperty => {
+                        self.indexing_property();
+                        step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
+                    }
+                    Instruction::CallMultifileProperty => {
                         self.multifile_property();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteMultifileProperty => {
+                    Instruction::ExecuteMultifileProperty => {
                         self.multifile_property();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallDiscontiguousProperty => {
+                    Instruction::CallDiscontiguousProperty => {
                         self.discontiguous_property();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteDiscontiguousProperty => {
+                    Instruction::ExecuteDiscontiguousProperty => {
                         self.discontiguous_property();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallDynamicProperty => {
+                    Instruction::CallDynamicProperty => {
                         self.dynamic_property();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteDynamicProperty => {
+                    Instruction::ExecuteDynamicProperty => {
                         self.dynamic_property();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallAbolishClause => {
+                    Instruction::CallAbolishClause => {
                         try_or_throw!(self.machine_st, self.abolish_clause(), continue);
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecuteAbolishClause => {
+                    Instruction::ExecuteAbolishClause => {
                         try_or_throw!(self.machine_st, self.abolish_clause(), continue);
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallAsserta => {
+                    Instruction::CallAsserta => {
                         try_or_throw!(
                             self.machine_st,
                             self.compile_assert(AppendOrPrepend::Prepend),
@@ -5666,7 +5612,7 @@ impl Machine {
                         );
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecuteAsserta => {
+                    Instruction::ExecuteAsserta => {
                         try_or_throw!(
                             self.machine_st,
                             self.compile_assert(AppendOrPrepend::Prepend),
@@ -5674,7 +5620,7 @@ impl Machine {
                         );
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallAssertz => {
+                    Instruction::CallAssertz => {
                         try_or_throw!(
                             self.machine_st,
                             self.compile_assert(AppendOrPrepend::Append),
@@ -5682,7 +5628,7 @@ impl Machine {
                         );
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecuteAssertz => {
+                    Instruction::ExecuteAssertz => {
                         try_or_throw!(
                             self.machine_st,
                             self.compile_assert(AppendOrPrepend::Append),
@@ -5690,15 +5636,15 @@ impl Machine {
                         );
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallRetract => {
-                        try_or_throw!(self.machine_st, self.retract_clause(), continue);
+                    Instruction::CallRetract => {
+                        self.retract_clause();
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecuteRetract => {
-                        try_or_throw!(self.machine_st, self.retract_clause(), continue);
+                    Instruction::ExecuteRetract => {
+                        self.retract_clause();
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallIsConsistentWithTermQueue => {
+                    Instruction::CallIsConsistentWithTermQueue => {
                         try_or_throw!(
                             self.machine_st,
                             self.is_consistent_with_term_queue(),
@@ -5706,7 +5652,7 @@ impl Machine {
                         );
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteIsConsistentWithTermQueue => {
+                    Instruction::ExecuteIsConsistentWithTermQueue => {
                         try_or_throw!(
                             self.machine_st,
                             self.is_consistent_with_term_queue(),
@@ -5714,23 +5660,23 @@ impl Machine {
                         );
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::CallFlushTermQueue => {
+                    Instruction::CallFlushTermQueue => {
                         try_or_throw!(self.machine_st, self.flush_term_queue(), continue);
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecuteFlushTermQueue => {
+                    Instruction::ExecuteFlushTermQueue => {
                         try_or_throw!(self.machine_st, self.flush_term_queue(), continue);
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallRemoveModuleExports => {
+                    Instruction::CallRemoveModuleExports => {
                         try_or_throw!(self.machine_st, self.remove_module_exports(), continue);
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecuteRemoveModuleExports => {
+                    Instruction::ExecuteRemoveModuleExports => {
                         try_or_throw!(self.machine_st, self.remove_module_exports(), continue);
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallAddNonCountedBacktracking => {
+                    Instruction::CallAddNonCountedBacktracking => {
                         try_or_throw!(
                             self.machine_st,
                             self.add_non_counted_backtracking(),
@@ -5738,7 +5684,7 @@ impl Machine {
                         );
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecuteAddNonCountedBacktracking => {
+                    Instruction::ExecuteAddNonCountedBacktracking => {
                         try_or_throw!(
                             self.machine_st,
                             self.add_non_counted_backtracking(),
@@ -5746,19 +5692,19 @@ impl Machine {
                         );
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallPredicateDefined => {
+                    Instruction::CallPredicateDefined => {
                         self.machine_st.fail = !self.predicate_defined();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecutePredicateDefined => {
+                    Instruction::ExecutePredicateDefined => {
                         self.machine_st.fail = !self.predicate_defined();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallStripModule => {
+                    Instruction::CallStripModule => {
                         self.strip_module();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteStripModule => {
+                    Instruction::ExecuteStripModule => {
                         self.strip_module();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
@@ -5770,7 +5716,7 @@ impl Machine {
                         try_or_throw!(self.machine_st, self.prepare_call_clause(arity), continue);
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallCompileInlineOrExpandedGoal => {
+                    Instruction::CallCompileInlineOrExpandedGoal => {
                         try_or_throw!(
                             self.machine_st,
                             self.compile_inline_or_expanded_goal(),
@@ -5778,7 +5724,7 @@ impl Machine {
                         );
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteCompileInlineOrExpandedGoal => {
+                    Instruction::ExecuteCompileInlineOrExpandedGoal => {
                         try_or_throw!(
                             self.machine_st,
                             self.compile_inline_or_expanded_goal(),
@@ -5786,17 +5732,18 @@ impl Machine {
                         );
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallIsExpandedOrInlined => {
+                    Instruction::CallIsExpandedOrInlined => {
                         self.machine_st.fail = !self.is_expanded_or_inlined();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteIsExpandedOrInlined => {
+                    Instruction::ExecuteIsExpandedOrInlined => {
                         self.machine_st.fail = !self.is_expanded_or_inlined();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
                     &Instruction::CallFastCallN(arity) => {
-                        let call_at_index =
-                            |wam: &mut Machine, name, arity, ptr| wam.try_call(name, arity, ptr);
+                        let call_at_index = |wam: &mut Machine, name: Atom, arity, ptr| {
+                            wam.try_call(name, arity, ptr)
+                        };
 
                         try_or_throw!(
                             self.machine_st,
@@ -5809,8 +5756,9 @@ impl Machine {
                         }
                     }
                     &Instruction::ExecuteFastCallN(arity) => {
-                        let call_at_index =
-                            |wam: &mut Machine, name, arity, ptr| wam.try_execute(name, arity, ptr);
+                        let call_at_index = |wam: &mut Machine, name: Atom, arity, ptr| {
+                            wam.try_execute(name, arity, ptr)
+                        };
 
                         try_or_throw!(
                             self.machine_st,
@@ -5822,204 +5770,80 @@ impl Machine {
                             self.machine_st.backtrack();
                         }
                     }
-                    &Instruction::CallGetClauseP => {
-                        let module_name = cell_as_atom!(self.deref_register(3));
-
-                        let (n, p) = self.get_clause_p(module_name);
-
-                        let r = self.machine_st.registers[2];
-                        let r = self.machine_st.store(self.machine_st.deref(r));
-
-                        let mut writer =
-                            Heap::functor_writer(functor!(atom!("-"), [fixnum(n), fixnum(p)]));
-
-                        let str_cell = backtrack_on_resource_error!(
-                            &mut self.machine_st,
-                            writer(&mut self.machine_st.heap),
-                            continue
-                        );
-
-                        let r = r.as_var().unwrap();
-
-                        self.machine_st.bind(r, str_cell);
-
-                        step_or_fail!(self.machine_st, self.machine_st.p += 1);
-                    }
-                    &Instruction::ExecuteGetClauseP => {
-                        let module_name = cell_as_atom!(self.deref_register(3));
-
-                        let (n, p) = self.get_clause_p(module_name);
-
-                        let r = self.machine_st.registers[2];
-                        let r = self.machine_st.store(self.machine_st.deref(r));
-
-                        let mut writer =
-                            Heap::functor_writer(functor!(atom!("-"), [fixnum(n), fixnum(p)]));
-
-                        let str_cell = backtrack_on_resource_error!(
-                            &mut self.machine_st,
-                            writer(&mut self.machine_st.heap),
-                            continue
-                        );
-
-                        let r = r.as_var().unwrap();
-                        self.machine_st.bind(r, str_cell);
-                        step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
-                    }
-                    &Instruction::CallInvokeClauseAtP => {
-                        let key_cell = self.machine_st.registers[1];
-                        let key = self.machine_st.name_and_arity_from_heap(key_cell).unwrap();
-
-                        let l = self.machine_st.registers[3];
-                        let l = self.machine_st.store(self.machine_st.deref(l));
-
-                        let l = match Number::try_from((l, &self.machine_st.arena.f64_tbl)) {
-                            Ok(Number::Fixnum(l)) => l.get_num() as usize,
-                            _ => unreachable!(),
-                        };
-
-                        let p = self.machine_st.registers[4];
-                        let p = self.machine_st.store(self.machine_st.deref(p));
-
-                        let p = match Number::try_from((p, &self.machine_st.arena.f64_tbl)) {
-                            Ok(Number::Fixnum(p)) => p.get_num() as usize,
-                            _ => unreachable!(),
-                        };
-
-                        let module_name = cell_as_atom!(self.deref_register(6));
-
-                        let compilation_target = match module_name {
-                            atom!("user") => CompilationTarget::User,
-                            _ => CompilationTarget::Module(module_name),
-                        };
-
-                        let skeleton = self
-                            .indices
-                            .get_predicate_skeleton_mut(&compilation_target, &key)
-                            .unwrap();
-
-                        if let Some(n) = skeleton.target_pos_of_clause_clause_loc(l) {
-                            let r = self
-                                .machine_st
-                                .store(self.machine_st.deref(self.machine_st.registers[5]));
-
-                            self.machine_st.unify_fixnum(
-                                /* FIXME this is not safe */
-                                unsafe { Fixnum::build_with_unchecked(n as i64) },
-                                r,
-                            );
-                        }
-
-                        self.machine_st.call_at_index(2, p);
-                    }
-                    &Instruction::ExecuteInvokeClauseAtP => {
-                        let key_cell = self.machine_st.registers[1];
-                        let key = self.machine_st.name_and_arity_from_heap(key_cell).unwrap();
-
-                        let l = self.machine_st.registers[3];
-                        let l = self.machine_st.store(self.machine_st.deref(l));
-
-                        let l = match Number::try_from((l, &self.machine_st.arena.f64_tbl)) {
-                            Ok(Number::Fixnum(l)) => l.get_num() as usize,
-                            _ => unreachable!(),
-                        };
-
-                        let p = self.machine_st.registers[4];
-                        let p = self.machine_st.store(self.machine_st.deref(p));
-
-                        let p = match Number::try_from((p, &self.machine_st.arena.f64_tbl)) {
-                            Ok(Number::Fixnum(p)) => p.get_num() as usize,
-                            _ => unreachable!(),
-                        };
-
-                        let module_name = cell_as_atom!(self.deref_register(6));
-
-                        let compilation_target = match module_name {
-                            atom!("user") => CompilationTarget::User,
-                            _ => CompilationTarget::Module(module_name),
-                        };
-
-                        let skeleton = self
-                            .indices
-                            .get_predicate_skeleton_mut(&compilation_target, &key)
-                            .unwrap();
-
-                        if let Some(n) = skeleton.target_pos_of_clause_clause_loc(l) {
-                            let r = self
-                                .machine_st
-                                .store(self.machine_st.deref(self.machine_st.registers[5]));
-
-                            self.machine_st.unify_fixnum(
-                                /* FIXME this is not safe */
-                                unsafe { Fixnum::build_with_unchecked(n as i64) },
-                                r,
-                            );
-                        }
-
-                        self.machine_st.execute_at_index(2, p);
-                    }
-                    &Instruction::CallGetFromAttributedVarList => {
+                    Instruction::CallGetFromAttributedVarList => {
                         self.get_from_attributed_variable_list();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteGetFromAttributedVarList => {
+                    Instruction::ExecuteGetFromAttributedVarList => {
                         self.get_from_attributed_variable_list();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallPutToAttributedVarList => {
+                    Instruction::CallPutToAttributedVarList => {
                         self.put_to_attributed_variable_list();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecutePutToAttributedVarList => {
+                    Instruction::ExecutePutToAttributedVarList => {
                         self.put_to_attributed_variable_list();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallDeleteFromAttributedVarList => {
+                    Instruction::CallDeleteFromAttributedVarList => {
                         self.delete_from_attributed_variable_list();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteDeleteFromAttributedVarList => {
+                    Instruction::ExecuteDeleteFromAttributedVarList => {
                         self.delete_from_attributed_variable_list();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallDeleteAllAttributesFromVar => {
+                    Instruction::CallDeleteAllAttributesFromVar => {
                         self.delete_all_attributes_from_var();
                         self.machine_st.p += 1;
                     }
-                    &Instruction::ExecuteDeleteAllAttributesFromVar => {
+                    Instruction::ExecuteDeleteAllAttributesFromVar => {
                         self.delete_all_attributes_from_var();
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallUnattributedVar => {
+                    Instruction::CallUnattributedVar => {
                         self.machine_st.unattributed_var();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteUnattributedVar => {
+                    Instruction::ExecuteUnattributedVar => {
                         self.machine_st.unattributed_var();
                         self.machine_st.p = self.machine_st.cp;
                     }
-                    &Instruction::CallGetDBRefs => {
+                    Instruction::CallGetDBRefs => {
                         self.get_db_refs();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteGetDBRefs => {
+                    Instruction::ExecuteGetDBRefs => {
                         self.get_db_refs();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
-                    &Instruction::CallInferenceLimitExceeded => {
+                    Instruction::CallInferenceLimitExceeded => {
                         self.inference_limit_exceeded();
                         step_or_fail!(self.machine_st, self.machine_st.p += 1);
                     }
-                    &Instruction::ExecuteInferenceLimitExceeded => {
+                    Instruction::ExecuteInferenceLimitExceeded => {
                         self.inference_limit_exceeded();
                         step_or_fail!(self.machine_st, self.machine_st.p = self.machine_st.cp);
                     }
                 }
             }
 
-            self.machine_st.check_for_interrupt();
+            if let Err(err) = self
+                .machine_st
+                .check_for_interrupt(|| functor_stub(atom!("dispatch_loop"), 0))
+            {
+                self.machine_st.throw_exception(err);
+                self.machine_st.backtrack();
+            };
         }
 
         std::process::ExitCode::SUCCESS
     }
+}
+
+#[cold] // this is a separate function so that we can annotate it as cold
+#[track_caller]
+fn handle_code_index_oob(code_len: usize, p: usize) -> ! {
+    panic!("code pointer p = {p} is oob for code area of size {code_len}");
 }

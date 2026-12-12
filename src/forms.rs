@@ -1,4 +1,4 @@
-use crate::arena::*;
+use crate::arena::alloc::*;
 use crate::atom_table::*;
 use crate::functor_macro::*;
 use crate::instructions::*;
@@ -6,6 +6,7 @@ use crate::machine::disjuncts::VarData;
 use crate::machine::loader::PredicateQueue;
 use crate::machine::machine_errors::*;
 use crate::machine::machine_indices::*;
+use crate::offset_table::*;
 use crate::parser::ast::*;
 use crate::parser::dashu::{Integer, Rational};
 use crate::parser::parser::CompositeOpDesc;
@@ -15,6 +16,7 @@ use dashu::base::Signed;
 use fxhash::FxBuildHasher;
 
 use indexmap::{IndexMap, IndexSet};
+use num_order::NumOrd;
 use ordered_float::OrderedFloat;
 
 use std::cell::Cell;
@@ -23,8 +25,11 @@ use std::collections::VecDeque;
 use std::convert::TryFrom;
 use std::fmt;
 use std::hash::{Hash, Hasher};
-use std::ops::{AddAssign, Deref, DerefMut};
+use std::num::NonZero;
+use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::LazyLock;
 
 pub type PredicateKey = (Atom, usize); // name, arity.
 
@@ -81,11 +86,6 @@ impl GenContext {
             &GenContext::Mid(cn) | &GenContext::Last(cn) => cn,
         }
     }
-
-    #[inline]
-    pub fn is_last(self) -> bool {
-        matches!(self, GenContext::Last(_))
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -102,14 +102,14 @@ pub enum RootIterationPolicy {
 }
 
 impl RootIterationPolicy {
-    #[inline(always)]
+    #[inline]
     pub fn iterable(&self) -> bool {
         matches!(self, RootIterationPolicy::Iterated)
     }
 }
 
 impl ChunkType {
-    #[inline(always)]
+    #[inline]
     pub fn to_gen_context(self, chunk_num: usize) -> GenContext {
         match self {
             ChunkType::Head => GenContext::Head,
@@ -118,73 +118,101 @@ impl ChunkType {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn is_last(self) -> bool {
         self == ChunkType::Last
     }
 }
 
-#[derive(Debug, Clone)] //, PartialOrd, PartialEq, Eq, Hash)]
-pub(crate) struct BranchNumber {
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Hash)]
+pub(crate) struct BranchNumber(pub(crate) Arc<BranchNumberInner>);
+
+impl Default for BranchNumber {
+    fn default() -> Self {
+        static DEFAULT_BRANCH_NUMBER: LazyLock<BranchNumber> = LazyLock::new(|| {
+            BranchNumber(Arc::new(BranchNumberInner {
+                branch_num: Rational::from(0),
+                delta: Rational::from(1u64 << 31),
+            }))
+        });
+        DEFAULT_BRANCH_NUMBER.clone()
+    }
+}
+
+impl Deref for BranchNumber {
+    type Target = BranchNumberInner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl BranchNumber {
+    pub(crate) fn split(&self) -> Self {
+        Self(Arc::new(self.0.split()))
+    }
+
+    pub(crate) fn incr_by_delta(&self) -> Self {
+        Self(Arc::new(self.0.incr_by_delta()))
+    }
+
+    pub(crate) fn halve_delta(&self) -> Self {
+        Self(Arc::new(self.0.halve_delta()))
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct BranchNumberInner {
     pub(crate) branch_num: Rational,
     pub(crate) delta: Rational,
 }
 
-impl Default for BranchNumber {
-    fn default() -> Self {
-        Self {
-            branch_num: Rational::from(0),
-            delta: Rational::from(1u64 << 31),
-        }
-    }
-}
-
-impl PartialEq<BranchNumber> for BranchNumber {
+impl PartialEq for BranchNumberInner {
     #[inline]
-    fn eq(&self, rhs: &BranchNumber) -> bool {
+    fn eq(&self, rhs: &Self) -> bool {
         self.branch_num == rhs.branch_num
     }
 }
 
-impl Eq for BranchNumber {}
+impl Eq for BranchNumberInner {}
 
-impl Hash for BranchNumber {
-    #[inline(always)]
+impl Hash for BranchNumberInner {
+    #[inline]
     fn hash<H: Hasher>(&self, hasher: &mut H) {
         self.branch_num.hash(hasher)
     }
 }
 
-impl PartialOrd<BranchNumber> for BranchNumber {
+impl PartialOrd<BranchNumberInner> for BranchNumberInner {
     #[inline]
-    fn partial_cmp(&self, rhs: &BranchNumber) -> Option<Ordering> {
+    fn partial_cmp(&self, rhs: &Self) -> Option<Ordering> {
         self.branch_num.partial_cmp(&rhs.branch_num)
     }
 }
 
-impl BranchNumber {
+impl BranchNumberInner {
     pub(crate) fn has_as_subbranch(&self, other: &Self) -> bool {
         other.delta <= self.delta
             && other.branch_num >= self.branch_num
             && other.branch_num < &self.branch_num + &self.delta
     }
 
-    pub(crate) fn split(&self) -> BranchNumber {
-        BranchNumber {
+    pub(crate) fn split(&self) -> BranchNumberInner {
+        BranchNumberInner {
             branch_num: self.branch_num.clone() + &self.delta / Rational::from(2),
             delta: &self.delta / Rational::from(4),
         }
     }
 
-    pub(crate) fn incr_by_delta(&self) -> BranchNumber {
-        BranchNumber {
+    pub(crate) fn incr_by_delta(&self) -> BranchNumberInner {
+        BranchNumberInner {
             branch_num: self.branch_num.clone() + &self.delta,
             delta: self.delta.clone(),
         }
     }
 
-    pub(crate) fn halve_delta(&self) -> BranchNumber {
-        BranchNumber {
+    pub(crate) fn halve_delta(&self) -> BranchNumberInner {
+        BranchNumberInner {
             branch_num: self.branch_num.clone(),
             delta: &self.delta / Rational::from(2),
         }
@@ -210,14 +238,14 @@ pub struct ChunkedTermVec {
 impl Deref for ChunkedTermVec {
     type Target = VecDeque<ChunkedTerms>;
 
-    #[inline(always)]
+    #[inline]
     fn deref(&self) -> &Self::Target {
         &self.chunk_vec
     }
 }
 
 impl DerefMut for ChunkedTermVec {
-    #[inline(always)]
+    #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.chunk_vec
     }
@@ -388,15 +416,15 @@ impl ClauseInfo for Rule {
 impl ClauseInfo for PredicateClause {
     fn name(&self) -> Option<Atom> {
         match self {
-            PredicateClause::Fact(ref term, ..) => term.head.name(),
-            PredicateClause::Rule(ref rule, ..) => rule.name(),
+            PredicateClause::Fact(term, ..) => term.head.name(),
+            PredicateClause::Rule(rule, ..) => rule.name(),
         }
     }
 
     fn arity(&self) -> usize {
         match self {
-            PredicateClause::Fact(ref term, ..) => term.head.arity(),
-            PredicateClause::Rule(ref rule, ..) => rule.arity(),
+            PredicateClause::Fact(term, ..) => term.head.arity(),
+            PredicateClause::Rule(rule, ..) => rule.arity(),
         }
     }
 }
@@ -408,17 +436,17 @@ pub enum PredicateClause {
 }
 
 impl PredicateClause {
-    pub(crate) fn args(&self) -> Option<&[Term]> {
+    pub(crate) fn args(&self) -> &[Term] {
         match self {
             PredicateClause::Fact(term, ..) => match &term.head {
-                Term::Clause(_, _, args) => Some(args),
-                _ => None,
+                Term::Clause(_, _, args) => args,
+                _ => &[],
             },
             PredicateClause::Rule(rule, ..) => {
                 if rule.head.1.is_empty() {
-                    None
+                    &[]
                 } else {
-                    Some(&rule.head.1)
+                    &rule.head.1
                 }
             }
         }
@@ -429,7 +457,7 @@ impl PredicateClause {
 pub struct ClauseSpan {
     pub left: usize,
     pub right: usize,
-    pub instantiated_arg_index: usize,
+    pub instantiated_arg_index: Option<NonZero<usize>>,
 }
 
 #[derive(Debug, Clone)]
@@ -460,9 +488,26 @@ pub enum MetaSpec {
     RequiresExpansionWithArgument(usize),
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub enum IndexingSpec {
+    #[default]
+    InstOnly, // +
+    NoIndexing, // -
+}
+
+impl IndexingSpec {
+    pub fn as_atom(self) -> Atom {
+        match self {
+            IndexingSpec::InstOnly => atom!("+"),
+            IndexingSpec::NoIndexing => atom!("-"),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Declaration {
     Dynamic(Atom, usize),
+    Indexing(Atom, Vec<IndexingSpec>),
     MetaPredicate(Atom, Atom, Vec<MetaSpec>), // module name, name, meta-specs
     Module(ModuleDecl),
     NonCountedBacktracking(Atom, usize), // name, arity
@@ -511,20 +556,18 @@ impl OpDecl {
     ) -> Result<(), SessionError> {
         let (spec, name) = (self.op_desc.get_spec(), self.name);
 
-        if spec.is_infix() {
-            if let Some(desc) = existing_desc {
-                if desc.post > 0 {
-                    return Err(SessionError::OpIsInfixAndPostFix(name));
-                }
-            }
+        if spec.is_infix()
+            && let Some(desc) = existing_desc
+            && desc.post > 0
+        {
+            return Err(SessionError::OpIsInfixAndPostFix(name));
         }
 
-        if spec.is_postfix() {
-            if let Some(desc) = existing_desc {
-                if desc.inf > 0 {
-                    return Err(SessionError::OpIsInfixAndPostFix(name));
-                }
-            }
+        if spec.is_postfix()
+            && let Some(desc) = existing_desc
+            && desc.inf > 0
+        {
+            return Err(SessionError::OpIsInfixAndPostFix(name));
         }
 
         self.insert_into_op_dir(op_dir);
@@ -581,13 +624,13 @@ pub(crate) fn fetch_op_spec_from_existing(
     op_desc: Option<OpDesc>,
     op_dir: &OpDir,
 ) -> Option<OpDesc> {
-    if let Some(ref op_desc) = &op_desc {
-        if op_desc.arity() != arity {
-            /* it's possible to extend operator functors with
-             * additional terms. When that happens,
-             * void the op_spec by returning None. */
-            return None;
-        }
+    if let Some(op_desc) = &op_desc
+        && op_desc.arity() != arity
+    {
+        /* it's possible to extend operator functors with
+         * additional terms. When that happens,
+         * void the op_spec by returning None. */
+        return None;
     }
 
     op_desc.or_else(|| fetch_op_spec(name, arity, op_dir))
@@ -603,10 +646,10 @@ pub(crate) fn fetch_op_spec(name: Atom, arity: usize, op_dir: &OpDir) -> Option<
             }
         }),
         1 => {
-            if let Some(op_desc) = op_dir.get(&(name, Fixity::Pre)) {
-                if op_desc.get_prec() > 0 {
-                    return Some(*op_desc);
-                }
+            if let Some(op_desc) = op_dir.get(&(name, Fixity::Pre))
+                && op_desc.get_prec() > 0
+            {
+                return Some(*op_desc);
             }
 
             op_dir.get(&(name, Fixity::Post)).and_then(|op_desc| {
@@ -645,6 +688,7 @@ pub struct Module {
     pub(crate) extensible_predicates: ExtensiblePredicates,
     pub(crate) local_extensible_predicates: LocalExtensiblePredicates,
     pub(crate) listing_src: ListingSource,
+    pub(super) indexing_specs: IndexingSpecDir,
 }
 
 // Module's and related types are defined in forms.
@@ -660,6 +704,7 @@ impl Module {
                 FxBuildHasher::default(),
             ),
             listing_src,
+            indexing_specs: IndexingSpecDir::with_hasher(FxBuildHasher::default()),
         }
     }
 
@@ -674,6 +719,7 @@ impl Module {
                 FxBuildHasher::default(),
             ),
             listing_src: ListingSource::DynamicallyGenerated,
+            indexing_specs: IndexingSpecDir::with_hasher(FxBuildHasher::default()),
         }
     }
 }
@@ -842,9 +888,9 @@ impl Number {
     pub(crate) fn is_positive(&self) -> bool {
         match self {
             Number::Fixnum(n) => n.get_num() > 0,
-            Number::Integer(ref n) => n.is_positive(),
+            Number::Integer(n) => n.is_positive(),
             Number::Float(f) => f.is_sign_positive(),
-            Number::Rational(ref r) => r.is_positive(),
+            Number::Rational(r) => r.is_positive(),
         }
     }
 
@@ -852,9 +898,9 @@ impl Number {
     pub(crate) fn is_negative(&self) -> bool {
         match self {
             Number::Fixnum(n) => n.get_num() < 0,
-            Number::Integer(ref n) => n.is_negative(),
+            Number::Integer(n) => n.is_negative(),
             &Number::Float(OrderedFloat(f)) => f.is_sign_negative() && f != -0f64,
-            Number::Rational(ref r) => r.is_negative(),
+            Number::Rational(r) => r.is_negative(),
         }
     }
 
@@ -862,9 +908,9 @@ impl Number {
     pub(crate) fn is_zero(&self) -> bool {
         match self {
             Number::Fixnum(n) => n.get_num() == 0,
-            Number::Integer(ref n) => n.is_zero(),
+            Number::Integer(n) => n.is_zero(),
             &Number::Float(OrderedFloat(f)) => f == 0.0 || f == -0.0,
-            Number::Rational(ref r) => r.is_zero(),
+            Number::Rational(r) => r.is_zero(),
         }
     }
 
@@ -876,86 +922,27 @@ impl Number {
 
 #[derive(Debug, Copy, Clone)]
 pub(crate) enum OptArgIndexKey {
-    Literal(usize, usize, Literal, Option<Literal>), // index, IndexingCode location, opt arg, alternatives
-    List(usize, usize),                              // index, IndexingCode location
     None,
-    Structure(usize, usize, Atom, usize), // index, IndexingCode location, name, arity
+    Literal(HeapCellValue), // opt arg, alternative
+    List,
+    Structure(Atom, usize), // name, arity
 }
 
-impl OptArgIndexKey {
-    #[inline]
-    pub(crate) fn take(&mut self) -> OptArgIndexKey {
-        std::mem::replace(self, OptArgIndexKey::None)
-    }
-
-    #[inline]
-    pub(crate) fn arg_num(&self) -> usize {
-        match &self {
-            OptArgIndexKey::Literal(arg_num, ..)
-            | OptArgIndexKey::Structure(arg_num, ..)
-            | OptArgIndexKey::List(arg_num, _) => {
-                // these are always at least 1.
-                *arg_num
+impl From<&'_ Term> for OptArgIndexKey {
+    fn from(term: &'_ Term) -> OptArgIndexKey {
+        match term {
+            &Term::Clause(_, atom!("."), ref terms) if terms.len() == 2 => OptArgIndexKey::List,
+            &Term::ConsCell(..) | &Term::PartialString(..) | &Term::CompleteString(..) => {
+                OptArgIndexKey::List
             }
-            OptArgIndexKey::None => 0,
-        }
-    }
-
-    #[inline]
-    pub(crate) fn is_some(&self) -> bool {
-        self.switch_on_term_loc().is_some()
-    }
-
-    #[inline]
-    pub(crate) fn switch_on_term_loc(&self) -> Option<usize> {
-        match &self {
-            OptArgIndexKey::Literal(_, loc, ..)
-            | OptArgIndexKey::Structure(_, loc, ..)
-            | OptArgIndexKey::List(_, loc) => Some(*loc),
-            OptArgIndexKey::None => None,
-        }
-    }
-
-    #[inline]
-    pub(crate) fn set_switch_on_term_loc(&mut self, value: usize) {
-        match self {
-            OptArgIndexKey::Literal(_, ref mut loc, ..)
-            | OptArgIndexKey::Structure(_, ref mut loc, ..)
-            | OptArgIndexKey::List(_, ref mut loc) => {
-                *loc = value;
+            &Term::Clause(_, name, ref terms) => OptArgIndexKey::Structure(name, terms.len()),
+            &Term::Literal(_, constant) => {
+                let literal = HeapCellValue::from(constant);
+                OptArgIndexKey::Literal(literal)
             }
-            OptArgIndexKey::None => {}
-        }
-    }
-}
-
-impl AddAssign<usize> for OptArgIndexKey {
-    #[inline]
-    fn add_assign(&mut self, n: usize) {
-        match self {
-            OptArgIndexKey::Literal(_, ref mut o, ..)
-            | OptArgIndexKey::List(_, ref mut o)
-            | OptArgIndexKey::Structure(_, ref mut o, ..) => {
-                *o += n;
+            &Term::Var(..) | &Term::AnonVar | Term::Stream(..) | Term::Process(..) => {
+                OptArgIndexKey::None
             }
-            OptArgIndexKey::None => {}
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct ClauseIndexInfo {
-    pub(crate) clause_start: usize,
-    pub(crate) opt_arg_index_key: OptArgIndexKey,
-}
-
-impl ClauseIndexInfo {
-    #[inline]
-    pub(crate) fn new(clause_start: usize) -> Self {
-        Self {
-            clause_start,
-            opt_arg_index_key: OptArgIndexKey::None,
-            // index_locs: vec![],
         }
     }
 }
@@ -985,14 +972,28 @@ impl PredicateInfo {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ClauseIndex {
+    pub(crate) clause_start: usize, // start of the clause *after* the IndexingLine if one exists & at the choice point if it doesn't.
+    pub(crate) index_loc: Option<usize>, // location of IndexingLine. if None, doesn't exist!
+}
+
+impl ClauseIndex {
+    #[inline]
+    pub(crate) fn add_to_index_loc(&mut self, clause_loc: usize) {
+        if let &mut Some(index_loc) = &mut self.index_loc {
+            self.index_loc = Some(index_loc + clause_loc);
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct LocalPredicateSkeleton {
     pub(crate) is_discontiguous: bool,
     pub(crate) is_dynamic: bool,
     pub(crate) is_multifile: bool,
-    pub(crate) clause_clause_locs: VecDeque<usize>,
-    pub(crate) clause_assert_margin: usize,
-    pub(crate) retracted_dynamic_clauses: Option<Vec<ClauseIndexInfo>>, // always None if non-dynamic.
+    pub(crate) prepend_append_margin: usize,
+    pub(crate) clause_indices: VecDeque<usize>,
 }
 
 impl LocalPredicateSkeleton {
@@ -1002,10 +1003,15 @@ impl LocalPredicateSkeleton {
             is_discontiguous: false,
             is_dynamic: false,
             is_multifile: false,
-            clause_clause_locs: VecDeque::new(),
-            clause_assert_margin: 0,
-            retracted_dynamic_clauses: Some(vec![]),
+            prepend_append_margin: 0,
+            clause_indices: VecDeque::new(),
         }
+    }
+
+    #[inline]
+    pub(crate) fn reset(&mut self) {
+        self.clause_indices.clear();
+        self.prepend_append_margin = 0;
     }
 
     #[inline]
@@ -1015,72 +1021,188 @@ impl LocalPredicateSkeleton {
             is_discontiguous: self.is_discontiguous,
             is_dynamic: self.is_dynamic,
             is_multifile: self.is_multifile,
-            has_clauses: !self.clause_clause_locs.is_empty(),
+            has_clauses: !self.clause_indices.is_empty(),
         }
-    }
-
-    #[inline]
-    pub(crate) fn reset(&mut self) {
-        self.clause_clause_locs.clear();
-        self.clause_assert_margin = 0;
-    }
-
-    #[inline]
-    pub(crate) fn add_retracted_dynamic_clause_info(&mut self, clause_info: ClauseIndexInfo) {
-        debug_assert!(self.is_dynamic);
-
-        if self.retracted_dynamic_clauses.is_none() {
-            self.retracted_dynamic_clauses = Some(vec![]);
-        }
-
-        self.retracted_dynamic_clauses
-            .as_mut()
-            .unwrap()
-            .push(clause_info);
     }
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct PredicateSkeleton {
     pub(crate) core: LocalPredicateSkeleton,
-    pub(crate) clauses: VecDeque<ClauseIndexInfo>,
+    pub(crate) clause_indices: VecDeque<ClauseIndex>, // sorted in clause order, descending/ascending around prepend_append_margin
 }
 
 impl PredicateSkeleton {
     #[inline]
     pub(crate) fn new() -> Self {
-        PredicateSkeleton {
+        Self {
             core: LocalPredicateSkeleton::new(),
-            clauses: VecDeque::new(),
-        }
-    }
-
-    #[inline]
-    pub(crate) fn predicate_info(&self) -> PredicateInfo {
-        PredicateInfo {
-            is_extensible: true,
-            is_discontiguous: self.core.is_discontiguous,
-            is_dynamic: self.core.is_dynamic,
-            is_multifile: self.core.is_multifile,
-            has_clauses: !self.clauses.is_empty(),
+            clause_indices: VecDeque::new(),
         }
     }
 
     pub(crate) fn target_pos_of_clause_clause_loc(
         &mut self,
-        clause_clause_loc: usize,
+        clause_index_loc: usize,
     ) -> Option<usize> {
-        let search_result = self.core.clause_clause_locs.make_contiguous()
-            [0..self.core.clause_assert_margin]
-            .binary_search_by(|loc| clause_clause_loc.cmp(loc));
+        let search_result = self.core.clause_indices.make_contiguous()
+            [0..self.core.prepend_append_margin]
+            .binary_search_by(|loc| clause_index_loc.cmp(loc));
 
         match search_result {
             Ok(loc) => Some(loc),
-            Err(_) => self.core.clause_clause_locs.make_contiguous()
-                [self.core.clause_assert_margin..]
-                .binary_search_by(|loc| loc.cmp(&clause_clause_loc))
-                .map(|loc| loc + self.core.clause_assert_margin)
+            Err(_) => self.core.clause_indices.make_contiguous()[self.core.prepend_append_margin..]
+                .binary_search_by(|loc| loc.cmp(&clause_index_loc))
+                .map(|loc| loc + self.core.prepend_append_margin)
                 .ok(),
         }
+    }
+}
+
+trait HashWritable {
+    fn write_to_hash<H: Hasher>(self, hasher: &mut H);
+}
+
+impl HashWritable for u64 {
+    fn write_to_hash<H: Hasher>(self, hasher: &mut H) {
+        hasher.write_u64(self);
+    }
+}
+
+impl HashWritable for u32 {
+    fn write_to_hash<H: Hasher>(self, hasher: &mut H) {
+        hasher.write_u32(self);
+    }
+}
+
+impl HeapCellValue {
+    // syntactic_hash and syntactic_eq are for hashing and comparing
+    // HeapCellValue's as syntactic values shallowly for
+    // indexing. particularly, different integer types with overlapping
+    // values.
+    pub fn syntactic_hash<H: Hasher>(self, f64_tbl: &F64Table, mut hasher: H) -> u64 {
+        read_heap_cell!(self,
+            (HeapCellValueTag::F64Offset, offset) => {
+                f64_tbl.get_entry(offset).hash(&mut hasher);
+            }
+            (HeapCellValueTag::Fixnum, n) => {
+                let n = n.get_num();
+
+                if n.is_negative() {
+                    hasher.write_i8(-1);
+                }
+
+                hasher.write_u64(n.unsigned_abs());
+            }
+            (HeapCellValueTag::Atom, (name, arity)) => {
+                hasher.write_u64(name.index);
+                hasher.write_usize(arity);
+            }
+            (HeapCellValueTag::Lis) => {
+                hasher.write_u64(atom!(".").index);
+                hasher.write_usize(2);
+            }
+            (HeapCellValueTag::Cons, cons_ptr) => {
+                let signed_int_hasher = |hasher: &mut H, sign, words: &[dashu::integer::Word]| {
+                    if matches!(sign, dashu::base::Sign::Negative) {
+                        hasher.write_i8(-1);
+                    }
+
+                    for word in words.iter().copied() {
+                        word.write_to_hash(hasher);
+                    }
+                };
+
+                match cons_ptr.get_tag() {
+                    ArenaHeaderTag::Integer => {
+                        let n = unsafe { cons_ptr.as_typed_ptr::<Integer>() };
+                        let (sign, words) = n.as_sign_words();
+                        signed_int_hasher(&mut hasher, sign, words);
+                    }
+                    ArenaHeaderTag::Rational => {
+                        let r = unsafe { cons_ptr.as_typed_ptr::<Rational>() };
+                        let (sign, words) = r.numerator().as_sign_words();
+                       signed_int_hasher(&mut hasher, sign, words);
+
+                       // ensure a Rational hashes exactly the equivalent integer
+                       // if its denominator is 1
+                       if !r.denominator().num_eq(&1) {
+                           let words = r.denominator().as_words();
+                           signed_int_hasher(&mut hasher, dashu::base::Sign::Positive, words);
+                       }
+                    }
+                    _ => {
+                        // pointer-based types like streams are compared by identity
+                        cons_ptr.hash(&mut hasher);
+                    }
+                }
+            }
+            _ => {}
+        );
+
+        hasher.finish()
+    }
+
+    pub fn syntactic_eq(self, f64_tbl: &F64Table, cell_2: HeapCellValue) -> bool {
+        read_heap_cell!(self,
+            (HeapCellValueTag::F64Offset, offset) => {
+                let val_1 = f64_tbl.get_entry(offset);
+
+                read_heap_cell!(cell_2,
+                    (HeapCellValueTag::F64Offset, offset) => {
+                        let val_2 = f64_tbl.get_entry(offset);
+                        val_1 == val_2
+                    }
+                    _ => {
+                        false
+                    }
+                )
+            }
+            (HeapCellValueTag::Fixnum, n) => {
+                let n = n.get_num();
+
+                match Number::try_from((cell_2, f64_tbl)) {
+                    Ok(Number::Integer(bigint)) => bigint.num_eq(&n),
+                    Ok(Number::Fixnum(fixnum)) => n.num_eq(&fixnum.get_num()),
+                    _ => false,
+                }
+            }
+            (HeapCellValueTag::Atom, (name_1, arity_1)) => {
+                read_heap_cell!(cell_2,
+                    (HeapCellValueTag::Atom, (name_2, arity_2)) => {
+                        name_1.index == name_2.index && arity_1 == arity_2
+                    }
+                    (HeapCellValueTag::Lis) => {
+                        name_1.index == atom!(".").index && arity_1 == 2
+                    }
+                    _ => {
+                        false
+                    }
+                )
+            }
+            (HeapCellValueTag::Lis) => {
+                read_heap_cell!(cell_2,
+                    (HeapCellValueTag::Atom, (name_2, arity_2)) => {
+                        atom!(".").index == name_2.index && 2 == arity_2
+                    }
+                    (HeapCellValueTag::Lis) => {
+                        true
+                    }
+                    _ => {
+                        false
+                    }
+                )
+            }
+            (HeapCellValueTag::Cons) => {
+                match (Number::try_from((self, f64_tbl)), Number::try_from((cell_2, f64_tbl))) {
+                    (Ok(n1), Ok(n2)) => n1 == n2,
+                    (Err(_), Err(_)) => self == cell_2,
+                    _ => false,
+                }
+            }
+            _ => {
+                false
+            }
+        )
     }
 }

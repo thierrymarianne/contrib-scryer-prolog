@@ -17,6 +17,7 @@ to learn more about them.
            seq//1,
            seqq//1,
            ... //0,
+           ...@ //0,
            (-->)/2
           ]).
 
@@ -243,11 +244,36 @@ seqq([Es|Ess]) --> seq(Es), seqq(Ess).
 %% ...//
 %
 % Describes an arbitrary number of elements
-...(Cs0,Cs) :-
-   Cs0 == [],
+...(Xs0, Xs) :-
+   Xs == [],
    !,
-   Cs0 = Cs.
-... --> [] | [_], ... .
+   '$skip_max_list'(_, _, Xs0,Xs1),
+   ...+(Xs1,Xs).
+...(Xs0, Xs) :-
+   ...+(Xs0,Xs).
+
+...+(Xs,Xs).
+...+([_|Xs0],Xs) :- ...+(Xs0,Xs).
+
+%% ...@ //0
+%
+%  Any sequence, like ... //0, at the end only.
+
+% Source: https://github.com/mthom/scryer-prolog/discussions/3080#discussioncomment-14387382
+
+...@(S0,S) :-
+    (  S \== [] -> representation_error(ending_nonterminal)
+    ;  '$skip_max_list'(_, _, S0,S1),
+       (  nonvar(S1) -> ...(S1,S)
+       ;  '$unattributed_var'(S1) -> ...(S1,S)
+       ;  freeze:get_atts(S1, frozen(Goal)),
+          nonvar(Goal),
+          Goal = pio:render_step(_,_,_,_) ->
+          freeze:put_atts(S1, -frozen(Goal))
+       ;  ...(S1,S) % does this ever happen?
+       )
+    ).
+
 
 % defer instantiation errors until runtime. instantiations may be made
 % then.

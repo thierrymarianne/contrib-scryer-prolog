@@ -1,4 +1,7 @@
-use crate::arena::*;
+use fxhash::FxBuildHasher;
+use indexmap::IndexSet;
+
+use crate::arena::alloc::*;
 use crate::atom_table::*;
 use crate::forms::*;
 use crate::heap_iter::*;
@@ -31,6 +34,7 @@ impl MachineState {
             arena: Arena::new().unwrap(),
             atom_tbl: AtomTable::new().unwrap(),
             pdl: Vec::with_capacity(1024),
+            unify_tabu_list: IndexSet::with_hasher(FxBuildHasher::default()),
             s: HeapPtr::default(),
             s_offset: 0,
             p: 0,
@@ -61,8 +65,7 @@ impl MachineState {
             cc: 0,
             global_clock: 0,
             dynamic_mode: FirstOrNext::First,
-            unify_fn: MachineState::unify,
-            bind_fn: MachineState::bind,
+            occurs_check: &Nsto,
             run_cleaners_fn: |_| false,
             throwing_resource_error: false,
         }
@@ -268,11 +271,6 @@ impl MachineState {
         unifier.unify_atom(atom, value);
     }
 
-    pub fn unify_char(&mut self, c: char, value: HeapCellValue) {
-        let mut unifier = DefaultUnifier::from(self);
-        unifier.unify_char(c, value);
-    }
-
     pub fn unify_fixnum(&mut self, n1: Fixnum, value: HeapCellValue) {
         let mut unifier = DefaultUnifier::from(self);
         unifier.unify_fixnum(n1, value);
@@ -314,7 +312,7 @@ impl MachineState {
         unifier.unify_internal();
     }
 
-    #[inline(always)]
+    #[inline]
     pub(super) fn effective_block(&self) -> usize {
         std::cmp::max(self.block, self.scc_block)
     }
@@ -340,7 +338,7 @@ impl MachineState {
         );
     }
 
-    #[inline(always)]
+    #[inline]
     pub(super) fn unwind_stack(&mut self) {
         self.b = self.effective_block();
         self.fail = true;
@@ -356,7 +354,7 @@ impl MachineState {
                 if self.s_offset == 0 {
                     // read the car of the list
                     let c = char_iter.next().unwrap();
-                    (char_as_cell!(c), c.len_utf8())
+                    (codepoint_as_cell!(c), c.len_utf8())
                 } else {
                     // read the (self.s_offset)^{th} cdr of the list
                     // self.s_offset is the number of bytes offset into the PStr
@@ -516,12 +514,13 @@ impl MachineState {
                     (HeapCellValueTag::PStrLoc, pstr_loc) => {
                         if n == 1 || n == 2 {
                             let a3 = self.registers[3];
-                            let mut char_iter = self.heap.char_iter(pstr_loc);
+                            let mut c_iter = self.heap.char_iter(pstr_loc);
 
-                            if let Some(c) = char_iter.next() {
+                            if let Some(c) = c_iter.next() {
                                 if n == 1 {
-                                    self.unify_char(c, a3);
-                                } else if char_iter.next().is_some() {
+                                    let c_atom = AtomCell::from_codepoint(c).get_name();
+                                    self.unify_atom(c_atom, a3);
+                                } else if c_iter.next().is_some() {
                                     unify_fn!(*self, pstr_loc_as_cell!(pstr_loc + c.len_utf8()), a3);
                                 } else {
                                     let tail_idx = Heap::pstr_tail_idx(pstr_loc + c.len_utf8());
@@ -558,6 +557,11 @@ impl MachineState {
     }
 
     pub fn compare_term_test(&self, h1: HeapCellValue, h2: HeapCellValue) -> Option<Ordering> {
+        // all derefs downstack from this function are heap bound so
+        // dereference stack vars pointing into the heap while possible
+        let h1 = self.store(h1);
+        let h2 = self.store(h2);
+
         for term_pair in ParallelHeapIter::from(self, h1, h2) {
             match term_pair {
                 TermPair::Vars(v1_offset, v2_offset) if v1_offset != v2_offset => {
@@ -573,7 +577,7 @@ impl MachineState {
         Some(Ordering::Equal)
     }
 
-    #[inline(always)]
+    #[inline]
     fn try_functor_compound_case(&mut self, name: Atom, arity: usize) {
         self.try_functor_unify_components(atom_as_cell!(name), arity);
     }
@@ -624,7 +628,7 @@ impl MachineState {
             }
         };
 
-        (self.bind_fn)(self, r, f_a);
+        self.occurs_check.bind(self, r, f_a);
         Ok(())
     }
 
@@ -860,13 +864,15 @@ impl MachineState {
 
         while let Some(iteratee) = heap_pstr_iter.next() {
             match iteratee {
-                PStrIteratee::Char { value: c, .. } => chars.push(char_as_cell!(c)),
+                PStrIteratee::Char { value: g } => {
+                    chars.push(codepoint_as_cell!(g));
+                }
                 PStrIteratee::PStrSlice {
                     slice_loc,
                     slice_len,
                 } => {
                     let pstr = heap_pstr_iter.heap.slice_to_str(slice_loc, slice_len);
-                    chars.extend(pstr.chars().map(|c| char_as_cell!(c)));
+                    chars.extend(pstr.chars().map(|c| codepoint_as_cell!(c)));
                 }
             }
         }
@@ -979,13 +985,5 @@ impl MachineState {
         }
 
         self.p += 1;
-    }
-
-    pub fn throw_interrupt_exception(&mut self) {
-        let err = self.interrupt_error();
-        let src = functor_stub(atom!("repl"), 0);
-        let err = self.error_form(err, src);
-
-        self.throw_exception(err);
     }
 }

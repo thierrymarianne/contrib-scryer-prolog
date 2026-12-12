@@ -18,7 +18,7 @@ The homepage of the project is: [**https://www.scryer.pl**](https://www.scryer.p
 
 Produce an implementation of the Warren Abstract Machine in Rust, done
 according to the progression of languages in [Warren's Abstract
-Machine: A Tutorial Reconstruction](https://github.com/mthom/scryer-prolog/blob/master/wambook/wambook.pdf).
+Machine: A Tutorial Reconstruction](https://codeberg.org/mthom/scryer-prolog/raw/branch/master/wambook/wambook.pdf).
 
 Phase 1 has been completed in that Scryer Prolog implements in some form
 all of the WAM book, including lists, cuts, Debray allocation, first
@@ -73,9 +73,10 @@ Extend Scryer Prolog to include the following, among other features:
   - [ ] Inlining all built-ins and system call instructions.
   - [x] Greatly reducing the number of instructions used to compile disjunctives.
   - [x] Storing short atoms to heap cells without writing them to the atom table.
+- [x] Configurable JIT/on-demand indexing over all arguments
+      (documented in "[Demand-Driven Indexing of Prolog Clauses](https://user.it.uu.se/~kostis/Papers/iclp07.pdf)").
 - [ ] A compacting garbage collector satisfying the five properties of
       "[Precise Garbage Collection in Prolog](https://www.complang.tuwien.ac.at/ulrich/papers/PDF/2008-ciclops.pdf)." (_in progress_)
-- [ ] Mode declarations.
 
 ## Phase 3
 
@@ -103,8 +104,6 @@ Gustafson's book "[The End of Error](http://www.johngustafson.net/unums.html)."
 3. Add concurrent tables to manage shared references to atoms and
 strings.
 
-4. Add some form of JIT predicate indexing.
-
 ## Installing Scryer Prolog
 
 ### Binaries
@@ -112,7 +111,7 @@ strings.
 Precompiled binaries for several platforms are available for download
 at:
 
-**https://github.com/mthom/scryer-prolog/releases/latest**
+**https://codeberg.org/mthom/scryer-prolog/releases**
 
 ### Native Compilation
 
@@ -134,7 +133,7 @@ under the `package.rust-version` key.
 ### From a local git checkout
 
 ```
-$> git clone https://github.com/mthom/scryer-prolog
+$> git clone https://codeberg.org/mthom/scryer-prolog
 $> cd scryer-prolog
 $> cargo build --release
 ```
@@ -425,7 +424,7 @@ arithmetic operators with the usual precedences,
 
 New operators can be defined using the `op` declaration.
 
-### First instantiated argument indexing
+### Argument indexing
 
 Scryer Prolog indexes on the leftmost argument that is not a variable
 in all clauses of a predicate's&nbsp;definition. We call this strategy
@@ -454,6 +453,22 @@ needed to benefit from indexing in such cases.
 Conventional first argument&nbsp;indexing naturally arises as a
 special case of this strategy, if the first argument is instantiated
 in any clause of a predicate's definition.
+
+Scryer's indexing is further generalized to work over *all* arguments
+of a predicate following [*Demand-Driven Indexing of Prolog
+Clauses*](https://user.it.uu.se/~kostis/Papers/iclp07.pdf). The
+`indexing/1` directive is used to control indexing per argument:
+
+<pre>
+:- indexing(<i>pred</i>(Arg<sub>1</sub>, Arg<sub>2</sub>, ..., Arg<sub>n</sub>)).
+</pre>
+
+Specifying `+` in an argument position means index that column,
+assuming every clause has an instantiated argument there. If some
+clause has a variable in that column, no index gets built for
+it. `-`&nbsp;means don't index that column at all, even if it's
+instantiated everywhere. Default with no directive is&nbsp;`+` on
+every argument.
 
 ### Strings and partial strings
 
@@ -880,6 +895,8 @@ Successful existing applications of Scryer Prolog include:
   trial&nbsp;design, described in [*An Executable Specification of
   Oncology Dose-Escalation Protocols with&nbsp;Prolog*](https://arxiv.org/abs/2402.08334)
   and culminating in&nbsp;[**DEDUCTION**](https://codeberg.org/dcnorris/DEDUCTION)
+- the core tax engine for VAT reasoning and compliance of the
+  Belgian&nbsp;company [VATmiraal](https://vatmiraal.be/)
 - semantic reasoning and queries in [AD4M](https://github.com/coasys/ad4m),
   an agent-centric distributed application meta-ontology.
 
@@ -902,15 +919,17 @@ in&nbsp;person.
   in Vienna, Austria. Its [announcement and discussion](https://github.com/mthom/scryer-prolog/discussions/2377).
 - [Scryer Prolog Meetup 2025](https://hsd-pbsa.de/veranstaltung/scryer-prolog-meetup-2025/)
   in Düsseldorf, Germany. Its [announcement and discussion](https://github.com/mthom/scryer-prolog/discussions/2948).
-- **Save the date:** The Scryer Prolog Meetup 2026
-  will take place on Oct.&nbsp;24th and 25th&nbsp;2026 in Vienna, Austria.
-  More information to follow.
+- [Scryer Prolog Meetup 2026](https://www.digitalaustria.gv.at/wissenswertes/events/scryerprologmeetup2026.html)
+  in Vienna, Austria. Its [announcement](https://github.com/mthom/scryer-prolog/discussions/3327).
+- **Save the date:** The Scryer Prolog Meetup 2027 will take place on
+  Oct.&nbsp;28th and 29th&nbsp;2027 in Düsseldorf, Germany. More
+  information will follow.
 
 ## Support and discussions
 
 If Scryer Prolog crashes or yields unexpected errors, consider filing
-an&nbsp;[issue](https://github.com/mthom/scryer-prolog/issues).
+an&nbsp;[issue](https://codeberg.org/mthom/scryer-prolog/issues).
 
-To get in touch with the Scryer Prolog community, participate in
-[discussions](https://github.com/mthom/scryer-prolog/discussions)
-or visit our #scryer IRC channel on [Libera](https://libera.chat)!
+To get in touch with the Scryer Prolog community, participate in the
+[Matrix&nbsp;space](https://matrix.to/#/#scryer-prolog:matrix.org) or
+visit our #scryer IRC channel on [Libera](https://libera.chat)!

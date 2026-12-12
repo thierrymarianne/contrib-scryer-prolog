@@ -1,15 +1,15 @@
 use std::borrow::Cow;
 use std::io::Write;
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{Receiver, Sender, channel};
 
-use rand::{rngs::StdRng, SeedableRng};
-
-use crate::Machine;
+use rand::{SeedableRng, rngs::StdRng};
 
 use super::{
-    bootstrapping_compile, current_dir, import_builtin_impls, libraries, load_module, Arena, Atom,
-    Callback, CompilationTarget, IndexStore, ListingSource, MachineArgs, MachineState, Stream,
+    Arena, Atom, CompilationTarget, IndexStore, ListingSource, MachineArgs, MachineState, Stream,
+    bootstrapping_compile, current_dir, import_builtin_impls, libraries, load_module,
 };
+use crate::Machine;
+use crate::arena::stream_insts::Callback;
 
 #[derive(Default)]
 enum OutputStreamConfigInner {
@@ -271,6 +271,9 @@ impl MachineBuilder {
             .streams
             .into_streams(&mut machine_st.arena, args.add_history);
 
+        let rng = StdRng::try_from_rng(&mut rand::rngs::SysRng)
+            .expect("should be able to initialize RNG");
+
         let mut wam = Machine {
             machine_st,
             indices: IndexStore::new(),
@@ -281,7 +284,7 @@ impl MachineBuilder {
             load_contexts: vec![],
             #[cfg(feature = "ffi")]
             foreign_function_table: Default::default(),
-            rng: StdRng::from_entropy(),
+            rng,
         };
 
         let mut lib_path = current_dir();

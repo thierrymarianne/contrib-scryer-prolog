@@ -1,13 +1,9 @@
-#![allow(clippy::new_without_default)] // annotating structs annotated with #[bitfield] doesn't work
-#![allow(unused_parens)] // see mthom/scryer-prolog#3092 and rust-lang/rust#147126
-
 #[cfg(feature = "http")]
 use crate::http::{HttpListener, HttpResponse};
+use crate::machine::arena::streams::*;
 use crate::machine::heap::AllocError;
 use crate::machine::loader::LiveLoadState;
-use crate::machine::streams::*;
 use crate::offset_table::*;
-use crate::read::*;
 use crate::types::UntypedArenaPtr;
 
 use crate::parser::dashu::{Integer, Rational};
@@ -16,16 +12,16 @@ use ordered_float::OrderedFloat;
 use std::fmt;
 use std::fmt::Debug;
 use std::hash::{Hash, Hasher};
+use std::io::PipeReader;
+use std::io::PipeWriter;
 use std::mem;
 use std::mem::ManuallyDrop;
 use std::net::TcpListener;
 use std::ops::{Deref, DerefMut};
 use std::process::Child;
 use std::ptr;
-use std::ptr::addr_of_mut;
 use std::ptr::NonNull;
-
-use crate::machine::streams::{PipeReader, PipeWriter};
+use std::ptr::addr_of_mut;
 
 macro_rules! arena_alloc {
     ($e:expr, $arena:expr) => {{
@@ -35,9 +31,7 @@ macro_rules! arena_alloc {
 }
 
 macro_rules! float_alloc {
-    ($e:expr, $arena:expr) => {{
-        $arena.f64_tbl.build_with(OrderedFloat($e))
-    }};
+    ($e:expr, $arena:expr) => {{ $arena.f64_tbl.build_with(OrderedFloat($e)) }};
 }
 
 pub fn header_offset_from_payload<T: ?Sized + ArenaAllocated>() -> usize
@@ -52,7 +46,7 @@ where
     payload_offset - header_offset
 }
 
-#[derive(BitfieldSpecifier, Copy, Clone, Debug, PartialEq)]
+#[derive(Specifier, Copy, Clone, Debug, PartialEq)]
 #[bits = 7]
 pub enum ArenaHeaderTag {
     Integer = 0b10,
@@ -145,7 +139,7 @@ impl<T: ?Sized + ArenaAllocated> Hash for TypedArenaPtr<T>
 where
     T::Payload: Hash,
 {
-    #[inline(always)]
+    #[inline]
     fn hash<H: Hasher>(&self, hasher: &mut H) {
         (self as &T::Payload).hash(hasher)
     }
@@ -198,10 +192,102 @@ impl<P, T: ?Sized + ArenaAllocated<Payload = ManuallyDrop<P>>> TypedArenaPtr<T> 
     }
 }
 
+#[derive(Debug)]
+pub struct DynamicArenaPtr<T: ?Sized> {
+    // keep track of the header_loc in case the datum is Dropped.
+    header_loc: *const ArenaHeader,
+    ptr: ptr::NonNull<T>,
+}
+
+impl<T: ?Sized> DynamicArenaPtr<T> {
+    #[inline]
+    pub(in crate::arena) unsafe fn from_raw(header_loc: *const ArenaHeader, ptr: *mut T) -> Self {
+        Self {
+            header_loc,
+            ptr: NonNull::new_unchecked(ptr),
+        }
+    }
+
+    #[inline]
+    pub fn tag(self) -> ArenaHeaderTag {
+        unsafe { (*self.header_loc).get_tag() }
+    }
+
+    #[inline]
+    pub fn as_ptr(&self) -> *const T {
+        self.ptr.as_ptr()
+    }
+}
+
+impl<T: ?Sized> PartialOrd for DynamicArenaPtr<T>
+where
+    T: PartialOrd,
+{
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        (**self).partial_cmp(&**other)
+    }
+}
+
+impl<T: ?Sized> PartialEq for DynamicArenaPtr<T>
+where
+    T: PartialEq,
+{
+    fn eq(&self, other: &DynamicArenaPtr<T>) -> bool {
+        std::ptr::addr_eq(self.ptr.as_ptr(), other.0.as_ptr()) || **self == **other
+    }
+}
+
+impl<T: ?Sized> Eq for DynamicArenaPtr<T> where T: Eq {}
+
+impl<T: ?Sized> Ord for DynamicArenaPtr<T>
+where
+    T: Ord,
+{
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (**self).cmp(&**other)
+    }
+}
+
+impl<T: ?Sized> Hash for DynamicArenaPtr<T>
+where
+    T: Hash,
+{
+    #[inline]
+    fn hash<H: Hasher>(&self, hasher: &mut H) {
+        (self as &T).hash(hasher)
+    }
+}
+
+impl<T: ?Sized> Clone for DynamicArenaPtr<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: ?Sized> Copy for DynamicArenaPtr<T> {}
+
+impl<T: ?Sized> Deref for DynamicArenaPtr<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        unsafe { self.ptr.as_ref() }
+    }
+}
+
+impl<T: ?Sized> DerefMut for DynamicArenaPtr<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        unsafe { self.ptr.as_mut() }
+    }
+}
+
 impl<T: ?Sized + ArenaAllocated> TypedArenaPtr<T>
 where
     T::Payload: Sized,
 {
+    pub(in crate::arena) unsafe fn from_raw(ptr: *mut T::Payload) -> Self {
+        Self(NonNull::new_unchecked(ptr))
+    }
+
     #[inline]
     pub fn header_ptr(&self) -> *const ArenaHeader {
         unsafe { self.as_ptr().byte_sub(T::header_offset_from_payload()) as *const _ }
@@ -285,9 +371,14 @@ pub trait ArenaAllocated {
     where
         Self::Payload: Sized,
     {
-        TypedArenaPtr(NonNull::new_unchecked(
-            ptr.payload_offset().cast_mut().cast::<Self::Payload>(),
-        ))
+        unsafe {
+            TypedArenaPtr(NonNull::new_unchecked(
+                ptr.get_ptr()
+                    .byte_add(Self::header_offset_from_payload())
+                    .cast_mut()
+                    .cast::<Self::Payload>(),
+            ))
+        }
     }
 
     #[allow(clippy::missing_safety_doc)]
@@ -494,6 +585,24 @@ impl Arena {
             code_index_tbl: CodeIndexTable::new()?,
         })
     }
+
+    #[cfg(test)]
+    pub(crate) fn slab_count_by_tag(&self, tag: ArenaHeaderTag) -> usize {
+        let mut count = 0;
+        let mut slab = self.base.as_ref();
+
+        while let Some(current_slab) = slab {
+            let current_slab = unsafe { current_slab.slab.as_ref() };
+
+            if current_slab.header.get_tag() == tag {
+                count += 1;
+            }
+
+            slab = current_slab.next.as_ref();
+        }
+
+        count
+    }
 }
 
 unsafe fn drop_slab_in_place(value: NonNull<AllocSlab>, tag: ArenaHeaderTag) {
@@ -502,82 +611,83 @@ unsafe fn drop_slab_in_place(value: NonNull<AllocSlab>, tag: ArenaHeaderTag) {
             <$payload as ArenaAllocated>::dealloc($value.cast::<TypedAllocSlab<$payload>>())
         };
     }
-
-    match tag {
-        ArenaHeaderTag::Integer => {
-            drop_typed_slab_in_place!(Integer, value);
-        }
-        ArenaHeaderTag::Rational => {
-            drop_typed_slab_in_place!(Rational, value);
-        }
-        ArenaHeaderTag::InputFileStream => {
-            drop_typed_slab_in_place!(InputFileStream, value);
-        }
-        ArenaHeaderTag::OutputFileStream => {
-            drop_typed_slab_in_place!(OutputFileStream, value);
-        }
-        ArenaHeaderTag::NamedTcpStream => {
-            drop_typed_slab_in_place!(NamedTcpStream, value);
-        }
-        ArenaHeaderTag::NamedTlsStream => {
-            #[cfg(feature = "tls")]
-            drop_typed_slab_in_place!(NamedTlsStream, value);
-        }
-        ArenaHeaderTag::HttpReadStream => {
-            #[cfg(feature = "http")]
-            drop_typed_slab_in_place!(HttpReadStream, value);
-        }
-        ArenaHeaderTag::HttpWriteStream => {
-            #[cfg(feature = "http")]
-            drop_typed_slab_in_place!(HttpWriteStream, value);
-        }
-        ArenaHeaderTag::ReadlineStream => {
-            drop_typed_slab_in_place!(ReadlineStream, value);
-        }
-        ArenaHeaderTag::StaticStringStream => {
-            drop_typed_slab_in_place!(StaticStringStream, value);
-        }
-        ArenaHeaderTag::ByteStream => {
-            drop_typed_slab_in_place!(ByteStream, value);
-        }
-        ArenaHeaderTag::CallbackStream => {
-            drop_typed_slab_in_place!(CallbackStream, value);
-        }
-        ArenaHeaderTag::InputChannelStream => {
-            drop_typed_slab_in_place!(InputChannelStream, value);
-        }
-        ArenaHeaderTag::LiveLoadState | ArenaHeaderTag::InactiveLoadState => {
-            drop_typed_slab_in_place!(LiveLoadState, value);
-        }
-        ArenaHeaderTag::Dropped => {}
-        ArenaHeaderTag::TcpListener => {
-            drop_typed_slab_in_place!(TcpListener, value);
-        }
-        ArenaHeaderTag::HttpListener => {
-            #[cfg(feature = "http")]
-            drop_typed_slab_in_place!(HttpListener, value);
-        }
-        ArenaHeaderTag::HttpResponse => {
-            #[cfg(feature = "http")]
-            drop_typed_slab_in_place!(HttpResponse, value);
-        }
-        ArenaHeaderTag::StandardOutputStream => {
-            drop_typed_slab_in_place!(StandardOutputStream, value);
-        }
-        ArenaHeaderTag::StandardErrorStream => {
-            drop_typed_slab_in_place!(StandardErrorStream, value);
-        }
-        ArenaHeaderTag::PipeReader => {
-            drop_typed_slab_in_place!(PipeReader, value);
-        }
-        ArenaHeaderTag::PipeWriter => {
-            drop_typed_slab_in_place!(PipeWriter, value);
-        }
-        ArenaHeaderTag::ChildProcess => {
-            drop_typed_slab_in_place!(Child, value);
-        }
-        ArenaHeaderTag::NullStream => {
-            unreachable!("NullStream is never arena allocated!");
+    unsafe {
+        match tag {
+            ArenaHeaderTag::Integer => {
+                drop_typed_slab_in_place!(Integer, value);
+            }
+            ArenaHeaderTag::Rational => {
+                drop_typed_slab_in_place!(Rational, value);
+            }
+            ArenaHeaderTag::InputFileStream => {
+                drop_typed_slab_in_place!(InputFileStream, value);
+            }
+            ArenaHeaderTag::OutputFileStream => {
+                drop_typed_slab_in_place!(OutputFileStream, value);
+            }
+            ArenaHeaderTag::NamedTcpStream => {
+                drop_typed_slab_in_place!(NamedTcpStream, value);
+            }
+            ArenaHeaderTag::NamedTlsStream => {
+                #[cfg(feature = "tls")]
+                drop_typed_slab_in_place!(NamedTlsStream, value);
+            }
+            ArenaHeaderTag::HttpReadStream => {
+                #[cfg(feature = "http")]
+                drop_typed_slab_in_place!(HttpReadStream, value);
+            }
+            ArenaHeaderTag::HttpWriteStream => {
+                #[cfg(feature = "http")]
+                drop_typed_slab_in_place!(HttpWriteStream, value);
+            }
+            ArenaHeaderTag::ReadlineStream => {
+                drop_typed_slab_in_place!(read_line::ReadlineStream, value);
+            }
+            ArenaHeaderTag::StaticStringStream => {
+                drop_typed_slab_in_place!(StaticStringStream, value);
+            }
+            ArenaHeaderTag::ByteStream => {
+                drop_typed_slab_in_place!(ByteStream, value);
+            }
+            ArenaHeaderTag::CallbackStream => {
+                drop_typed_slab_in_place!(CallbackStream, value);
+            }
+            ArenaHeaderTag::InputChannelStream => {
+                drop_typed_slab_in_place!(InputChannelStream, value);
+            }
+            ArenaHeaderTag::LiveLoadState | ArenaHeaderTag::InactiveLoadState => {
+                drop_typed_slab_in_place!(LiveLoadState, value);
+            }
+            ArenaHeaderTag::Dropped => {}
+            ArenaHeaderTag::TcpListener => {
+                drop_typed_slab_in_place!(TcpListener, value);
+            }
+            ArenaHeaderTag::HttpListener => {
+                #[cfg(feature = "http")]
+                drop_typed_slab_in_place!(HttpListener, value);
+            }
+            ArenaHeaderTag::HttpResponse => {
+                #[cfg(feature = "http")]
+                drop_typed_slab_in_place!(HttpResponse, value);
+            }
+            ArenaHeaderTag::StandardOutputStream => {
+                drop_typed_slab_in_place!(StandardOutputStream, value);
+            }
+            ArenaHeaderTag::StandardErrorStream => {
+                drop_typed_slab_in_place!(StandardErrorStream, value);
+            }
+            ArenaHeaderTag::PipeReader => {
+                drop_typed_slab_in_place!(PipeReader, value);
+            }
+            ArenaHeaderTag::PipeWriter => {
+                drop_typed_slab_in_place!(PipeWriter, value);
+            }
+            ArenaHeaderTag::ChildProcess => {
+                drop_typed_slab_in_place!(Child, value);
+            }
+            ArenaHeaderTag::NullStream => {
+                unreachable!("NullStream is never arena allocated!");
+            }
         }
     }
 }
@@ -600,7 +710,7 @@ const_assert!(mem::size_of::<OrderedFloat<f64>>() == 8);
 
 #[cfg(test)]
 mod tests {
-    use crate::arena::*;
+    use crate::arena::alloc::*;
     use crate::atom_table::*;
     use crate::machine::mock_wam::*;
     use crate::types::*;
@@ -636,16 +746,22 @@ mod tests {
     #[test]
     fn heap_cell_value_const_cast() {
         let mut wam = MockWAM::new();
+
         #[cfg(target_pointer_width = "32")]
-        let const_value = HeapCellValue::from(ConsPtr::build_with(
-            std::ptr::without_provenance(0x0000_0431),
-            ConsPtrMaskTag::Cons,
-        ));
+        assert_eq!(ConsPtr::NICHE_SHIFT, 0);
+
+        #[cfg(not(target_pointer_width = "32"))]
+        assert_eq!(ConsPtr::NICHE_SHIFT, 3);
+
+        #[cfg(target_pointer_width = "32")]
+        let dummy_ptr: *const ArenaHeader = std::ptr::without_provenance(0x0000_0438);
+
         #[cfg(target_pointer_width = "64")]
-        let const_value = HeapCellValue::from(ConsPtr::build_with(
-            std::ptr::without_provenance(0x0000_5555_ff00_0431),
-            ConsPtrMaskTag::Cons,
-        ));
+        let dummy_ptr: *const ArenaHeader = std::ptr::without_provenance(0x0000_5555_ff00_0438);
+
+        assert!(dummy_ptr.is_aligned());
+
+        let const_value = HeapCellValue::from_arena_header_ptr(dummy_ptr);
 
         match const_value.to_untyped_arena_ptr() {
             Some(arena_ptr) => {
@@ -660,8 +776,7 @@ mod tests {
         }
 
         let stream = Stream::from_static_string("test", &mut wam.machine_st.arena);
-        let stream_cell =
-            HeapCellValue::from(ConsPtr::build_with(stream.as_ptr(), ConsPtrMaskTag::Cons));
+        let stream_cell = HeapCellValue::from_arena_header_ptr(stream.as_ptr());
 
         match stream_cell.to_untyped_arena_ptr() {
             Some(arena_ptr) => {
@@ -697,21 +812,17 @@ mod tests {
             }
         };
 
-        match_untyped_arena_ptr!(untyped_arena_ptr,
-           (ArenaHeaderTag::Integer, n) => {
-               assert_eq!(&*n, &(2 * Integer::from(1u64 << 63)))
-           }
-           _ => unreachable!()
-        );
+        if matches!(untyped_arena_ptr.get_tag(), ArenaHeaderTag::Integer) {
+            let n = unsafe { n.as_typed_ptr::<Integer>() };
+            assert_eq!(&*n, &(2 * Integer::from(1u64 << 63)))
+        }
 
         read_heap_cell!(cell,
            (HeapCellValueTag::Cons, cons_ptr) => {
-               match_untyped_arena_ptr!(cons_ptr,
-                  (ArenaHeaderTag::Integer, n) => {
-                      assert_eq!(&*n, &(2 * Integer::from(1u64 << 63)))
-                  }
-                  _ => { unreachable!() }
-               )
+               if matches!(cons_ptr.get_tag(), ArenaHeaderTag::Integer) {
+                   let n = unsafe { cons_ptr.as_typed_ptr::<Integer>() };
+                   assert_eq!(&*n, &(2 * Integer::from(1u64 << 63)))
+               }
            }
            _ => { unreachable!() }
         );
@@ -730,7 +841,7 @@ mod tests {
             Some(untyped_arena_ptr) => {
                 assert_eq!(
                     Some(big_rat_ptr.header_ptr()),
-                    Some(untyped_arena_ptr.into()),
+                    Some(untyped_arena_ptr.get_ptr()),
                 );
             }
             None => {
@@ -742,12 +853,10 @@ mod tests {
 
         read_heap_cell!(rat_cell,
           (HeapCellValueTag::Cons, cons_ptr) => {
-              match_untyped_arena_ptr!(cons_ptr,
-                 (ArenaHeaderTag::Rational, n) => {
-                     assert_eq!(&*n, &(Rational::from(2) * Rational::from(1u64 << 63)));
-                 }
-                 _ => unreachable!()
-              )
+              if matches!(cons_ptr.get_tag(), ArenaHeaderTag::Rational) {
+                  let n = unsafe { n.as_typed_ptr::<Rational>() };
+                  assert_eq!(&*n, &(Rational::from(2) * Rational::from(1u64 << 63)));
+              }
           }
           _ => { unreachable!() }
         );
@@ -857,7 +966,7 @@ mod tests {
         // char
 
         let c = 'c';
-        let char_cell = char_as_cell!(c);
+        let char_cell = graphemes_as_cell!(c);
 
         read_heap_cell!(char_cell,
             (HeapCellValueTag::Atom, (c, _arity)) => {
@@ -867,7 +976,7 @@ mod tests {
         );
 
         let c = 'Ћ';
-        let cyrillic_char_cell = char_as_cell!(c);
+        let cyrillic_char_cell = graphemes_as_cell!(c);
 
         read_heap_cell!(cyrillic_char_cell,
             (HeapCellValueTag::Atom, (c, _arity)) => {

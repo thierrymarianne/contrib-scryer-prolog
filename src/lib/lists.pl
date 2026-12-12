@@ -53,6 +53,7 @@ List manipulation predicates
 
 :- meta_predicate(foldl(3, ?, ?, ?)).
 :- meta_predicate(foldl(4, ?, ?, ?, ?)).
+:- meta_predicate(foldl(5, ?, ?, ?, ?, ?)).
 
 :- use_module(library(error)).
 
@@ -178,10 +179,7 @@ memberchk(X, Xs) :- member(X, Xs), !.
 %     ?- reverse([1,2,3], [3,2,1]).
 %        true.
 %
-reverse(Xs, Ys) :-
-    (  nonvar(Xs) -> reverse(Xs, Ys, [], Xs)
-    ;  reverse(Ys, Xs, [], Ys)
-    ).
+reverse(Xs, Ys) :- reverse(Xs, Ys, [], Xs).
 
 reverse([], [], YsRev, YsRev).
 reverse([_|Xs], [Y1|Ys], YsPreludeRev, Xss) :-

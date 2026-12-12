@@ -1,7 +1,4 @@
-#![allow(clippy::new_without_default)] // annotating structs annotated with #[bitfield] doesn't work
-#![allow(unused_parens)] // see mthom/scryer-prolog#3092 and rust-lang/rust#147126
-
-use crate::arena::Arena;
+use crate::arena::alloc::Arena;
 use crate::forms::Number;
 #[cfg(test)]
 pub(crate) use crate::machine::gc::StacklessPreOrderHeapIter;
@@ -17,7 +14,7 @@ use crate::types::*;
 use core::marker::PhantomData;
 use fxhash::FxBuildHasher;
 use indexmap::IndexSet;
-use scryer_modular_bitfield::prelude::*;
+use modular_bitfield::prelude::*;
 use std::cmp::Ordering;
 
 use std::ops::Deref;
@@ -29,7 +26,7 @@ use std::vec::Vec;
 // None's and pairs of variables as the Iterator Item.
 
 pub struct ParallelHeapIter<'a> {
-    stack: Vec<HeapCellValue>,
+    stack: Vec<(HeapCellValue, HeapCellValue)>,
     heap: &'a Heap,
     arena: &'a Arena,
     tabu_list: IndexSet<(usize, usize), FxBuildHasher>,
@@ -38,7 +35,7 @@ pub struct ParallelHeapIter<'a> {
 impl<'a> ParallelHeapIter<'a> {
     pub fn from(machine_st: &'a MachineState, h1: HeapCellValue, h2: HeapCellValue) -> Self {
         Self {
-            stack: vec![h2, h1],
+            stack: vec![(h1, h2)],
             heap: &machine_st.heap,
             arena: &machine_st.arena,
             tabu_list: IndexSet::with_hasher(FxBuildHasher::new()),
@@ -92,10 +89,8 @@ impl Iterator for ParallelHeapIter<'_> {
     fn next(&mut self) -> Option<Self::Item> {
         use crate::offset_table::F64Offset;
 
-        while let Some(s1) = self.stack.pop() {
+        while let Some((s1, s2)) = self.stack.pop() {
             let s1 = heap_bound_deref(self.heap, s1);
-
-            let s2 = self.stack.pop().unwrap();
             let s2 = heap_bound_deref(self.heap, s2);
 
             let v1 = heap_bound_store(self.heap, s1);
@@ -184,13 +179,12 @@ impl Iterator for ParallelHeapIter<'_> {
                                     // like the action of partial_string_to_stack here but the
                                     // ordering of stack pushes is (crucially for comparison
                                     // correctness) different.
-                                    let (c, succ_cell) = self.heap.last_str_char_and_tail(l2);
+                                    let (c, succ_cell) = self.heap.chars_and_tail_at(l2);
 
-                                    self.stack.push(succ_cell);
-                                    self.stack.push(heap_loc_as_cell!(l1 + 1));
+                                    let atom = AtomCell::from_codepoint(c).get_name();
 
-                                    self.stack.push(char_as_cell!(c));
-                                    self.stack.push(heap_loc_as_cell!(l1));
+                                    self.stack.push((heap_loc_as_cell!(l1 + 1), succ_cell));
+                                    self.stack.push((heap_loc_as_cell!(l1), atom_as_cell!(atom)));
                                 }
                                 (HeapCellValueTag::Lis, l2) => {
                                     if self.tabu_list.contains(&(l1, l2)) {
@@ -199,11 +193,8 @@ impl Iterator for ParallelHeapIter<'_> {
 
                                     self.tabu_list.insert((l1, l2));
 
-                                    self.stack.push(self.heap[l2 + 1]);
-                                    self.stack.push(self.heap[l1 + 1]);
-
-                                    self.stack.push(self.heap[l2]);
-                                    self.stack.push(self.heap[l1]);
+                                    self.stack.push((self.heap[l1 + 1], self.heap[l2 + 1]));
+                                    self.stack.push((self.heap[l1], self.heap[l2]));
                                 }
                                 (HeapCellValueTag::Str, s2) => {
                                     if self.tabu_list.contains(&(l1, s2)) {
@@ -217,11 +208,8 @@ impl Iterator for ParallelHeapIter<'_> {
 
                                     self.tabu_list.insert((l1, s2));
 
-                                    self.stack.push(self.heap[s2 + 2]);
-                                    self.stack.push(self.heap[l1 + 1]);
-
-                                    self.stack.push(self.heap[s2 + 1]);
-                                    self.stack.push(self.heap[l1]);
+                                    self.stack.push((self.heap[l1 + 1], self.heap[s2 + 2]));
+                                    self.stack.push((self.heap[l1], self.heap[s2 + 1]));
                                 }
                                 _ => {
                                     unreachable!();
@@ -239,8 +227,7 @@ impl Iterator for ParallelHeapIter<'_> {
                                         PStrSegmentCmpResult::Continue(v1, v2) => {
                                             self.tabu_list.insert((l1, l2));
 
-                                            self.stack.push(v1.offset_by(l1));
-                                            self.stack.push(v2.offset_by(l2));
+                                            self.stack.push((v1.offset_by(l1), v2.offset_by(l2)));
                                         }
                                         PStrSegmentCmpResult::Less => {
                                             self.stack.clear();
@@ -259,13 +246,11 @@ impl Iterator for ParallelHeapIter<'_> {
 
                                     self.tabu_list.insert((l1, l2));
 
-                                    let (c, succ_cell) = self.heap.last_str_char_and_tail(l1);
+                                    let (c, succ_cell) = self.heap.chars_and_tail_at(l1);
+                                    let atom = AtomCell::from_codepoint(c).get_name();
 
-                                    self.stack.push(succ_cell);
-                                    self.stack.push(heap_loc_as_cell!(l2 + 1));
-
-                                    self.stack.push(char_as_cell!(c));
-                                    self.stack.push(heap_loc_as_cell!(l2));
+                                    self.stack.push((succ_cell, heap_loc_as_cell!(l2 + 1)));
+                                    self.stack.push((atom_as_cell!(atom), heap_loc_as_cell!(l2)));
                                 }
                                 (HeapCellValueTag::Str, s2) => {
                                     if self.tabu_list.contains(&(l1, s2)) {
@@ -279,13 +264,12 @@ impl Iterator for ParallelHeapIter<'_> {
 
                                     some_or_return!(self.parallel_cmp((2, atom!(".")), (a2, n2), v1, v2));
 
-                                    let (c, succ_cell) = self.heap.last_str_char_and_tail(l1);
+                                    let (c, succ_cell) = self.heap.chars_and_tail_at(l1);
 
-                                    self.stack.push(heap_loc_as_cell!(s2+2));
-                                    self.stack.push(succ_cell);
+                                    let atom = AtomCell::from_codepoint(c).get_name();
 
-                                    self.stack.push(heap_loc_as_cell!(s2+1));
-                                    self.stack.push(char_as_cell!(c));
+                                    self.stack.push((succ_cell, heap_loc_as_cell!(s2+2)));
+                                    self.stack.push((atom_as_cell!(atom), heap_loc_as_cell!(s2+1)));
                                 }
                                 _ => {
                                     unreachable!()
@@ -310,8 +294,7 @@ impl Iterator for ParallelHeapIter<'_> {
                                     self.tabu_list.insert((s1, s2));
 
                                     for idx in (1 .. a1+1).rev() {
-                                        self.stack.push(self.heap[s2+idx]);
-                                        self.stack.push(self.heap[s1+idx]);
+                                        self.stack.push((self.heap[s1+idx], self.heap[s2+idx]));
                                     }
                                 }
                                 (HeapCellValueTag::Lis, l2) => {
@@ -324,11 +307,9 @@ impl Iterator for ParallelHeapIter<'_> {
 
                                     some_or_return!(self.parallel_cmp((a1, n1), (2, atom!(".")), v1, v2));
 
-                                    self.stack.push(self.heap[l2]);
-                                    self.stack.push(self.heap[s1+1]);
+                                    self.stack.push((self.heap[s1+1], self.heap[l2]));
 
-                                    self.stack.push(self.heap[l2+1]);
-                                    self.stack.push(self.heap[s1+2]);
+                                    self.stack.push((self.heap[s1+2], self.heap[l2+1]));
                                 }
                                 (HeapCellValueTag::PStrLoc, l2) => {
                                     if self.tabu_list.contains(&(s1, l2)) {
@@ -342,13 +323,11 @@ impl Iterator for ParallelHeapIter<'_> {
 
                                     self.tabu_list.insert((s1, l2));
 
-                                    let (c, succ_cell) = self.heap.last_str_char_and_tail(l2);
+                                    let (c, succ_cell) = self.heap.chars_and_tail_at(l2);
+                                    let atom = AtomCell::from_codepoint(c).get_name();
 
-                                    self.stack.push(succ_cell);
-                                    self.stack.push(heap_loc_as_cell!(s1+2));
-
-                                    self.stack.push(char_as_cell!(c));
-                                    self.stack.push(heap_loc_as_cell!(s1+1));
+                                    self.stack.push((heap_loc_as_cell!(s1+2), succ_cell));
+                                    self.stack.push((heap_loc_as_cell!(s1+1), atom_as_cell!(atom)));
                                 }
                                 _ => {
                                     unreachable!()
@@ -370,7 +349,7 @@ impl Iterator for ParallelHeapIter<'_> {
     }
 }
 
-#[inline(always)]
+#[inline]
 pub fn eager_stackful_preorder_iter(
     heap: &mut Heap,
     value: HeapCellValue,
@@ -383,7 +362,7 @@ pub fn eager_stackful_preorder_iter(
  * cyclic terms for the sake of skipping them at the second visit but
  * leaves them marked until it is dropped. This makes for, e.g., more
  * efficient ground/1 and term_variables/2 definitions.
-*/
+ */
 
 pub struct EagerStackfulPreOrderHeapIter<'a> {
     start_value: HeapCellValue,
@@ -496,7 +475,7 @@ impl<'a> Iterator for EagerStackfulPreOrderHeapIter<'a> {
     }
 }
 
-#[derive(BitfieldSpecifier, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Specifier, Clone, Copy, Debug, PartialEq, Eq)]
 #[bits = 2]
 enum IterStackLocTag {
     Iterable,
@@ -504,7 +483,7 @@ enum IterStackLocTag {
     PendingMark,
 }
 
-#[derive(BitfieldSpecifier, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Specifier, Clone, Copy, Debug, PartialEq, Eq)]
 #[bits = 1]
 pub enum HeapOrStackTag {
     Heap,
@@ -572,7 +551,7 @@ pub trait ListElisionPolicy {
 pub struct ListElider {}
 
 impl ListElisionPolicy for ListElider {
-    #[inline(always)]
+    #[inline]
     fn elide_lists() -> bool {
         true
     }
@@ -582,7 +561,7 @@ impl ListElisionPolicy for ListElider {
 pub struct NonListElider {}
 
 impl ListElisionPolicy for NonListElider {
-    #[inline(always)]
+    #[inline]
     fn elide_lists() -> bool {
         false
     }
@@ -856,7 +835,7 @@ impl<'a, ElideLists: ListElisionPolicy> Iterator for StackfulPreOrderHeapIter<'a
     }
 }
 
-#[inline(always)]
+#[inline]
 pub(crate) fn cycle_detecting_stackless_preorder_iter(
     heap: &'_ mut Heap,
     start: usize,
@@ -866,7 +845,7 @@ pub(crate) fn cycle_detecting_stackless_preorder_iter(
     CycleDetectingIter::new(heap, start)
 }
 
-#[inline(always)]
+#[inline]
 pub(crate) fn stackful_preorder_iter<'a, ElideLists: ListElisionPolicy>(
     heap: &'a mut Heap,
     stack: &'a mut Stack,
@@ -950,7 +929,7 @@ impl<Iter: FocusedHeapIter> Iterator for PostOrderIterator<Iter> {
 }
 
 impl<Iter: FocusedHeapIter> FocusedHeapIter for PostOrderIterator<Iter> {
-    #[inline(always)]
+    #[inline]
     fn focus(&self) -> IterStackLoc {
         self.focus
     }
@@ -997,7 +976,7 @@ mod tests {
     pub(crate) type RightistPostOrderHeapIter<'a> =
         PostOrderIterator<StacklessPreOrderHeapIter<'a, IteratorUMP>>;
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn stackless_preorder_iter(
         heap: &mut Heap,
         start: usize,
@@ -1014,7 +993,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "it takes too long to run")]
     fn heap_stackless_iter_tests() {
         let mut wam = MockWAM::new();
 
@@ -1191,7 +1169,7 @@ mod tests {
         // two-part complete string, then a three-part cyclic string
         // involving an uncompacted list of chars.
 
-        wam.machine_st.heap.allocate_pstr("abc ").unwrap();
+        wam.machine_st.heap.allocate_pstr(b"abc ").unwrap();
 
         wam.machine_st.heap.push_cell(heap_loc_as_cell!(1)).unwrap();
         wam.machine_st.heap.push_cell(pstr_loc_as_cell!(0)).unwrap();
@@ -1212,7 +1190,7 @@ mod tests {
 
         wam.machine_st.heap[1] = pstr_loc_as_cell!(heap_index!(3));
 
-        wam.machine_st.heap.allocate_pstr("def").unwrap();
+        wam.machine_st.heap.allocate_pstr(b"def").unwrap();
 
         wam.machine_st.heap.push_cell(heap_loc_as_cell!(4)).unwrap();
         wam.machine_st.heap.push_cell(pstr_loc_as_cell!(0)).unwrap();
@@ -2241,7 +2219,7 @@ mod tests {
         // two-part complete string, then a three-part cyclic string
         // involving an uncompacted list of chars.
 
-        wam.machine_st.heap.allocate_pstr("abc ").unwrap();
+        wam.machine_st.heap.allocate_pstr(b"abc ").unwrap();
 
         wam.machine_st.heap.push_cell(heap_loc_as_cell!(1)).unwrap();
         wam.machine_st.heap.push_cell(pstr_loc_as_cell!(0)).unwrap();
@@ -2265,7 +2243,7 @@ mod tests {
         }
 
         wam.machine_st.heap[1] = pstr_loc_as_cell!(heap_index!(3));
-        wam.machine_st.heap.allocate_pstr("def").unwrap();
+        wam.machine_st.heap.allocate_pstr(b"def").unwrap();
 
         wam.machine_st.heap.push_cell(heap_loc_as_cell!(4)).unwrap();
         wam.machine_st.heap.push_cell(pstr_loc_as_cell!(0)).unwrap();
@@ -2509,7 +2487,7 @@ mod tests {
         let mut writer = wam.machine_st.heap.reserve(96).unwrap();
 
         writer.write_with(|section| {
-            section.push_pstr("a string");
+            section.push_pstr(b"a string");
             section.push_cell(empty_list_as_cell!());
             section.push_cell(pstr_loc_as_cell!(0));
         });
@@ -2843,7 +2821,7 @@ mod tests {
         // two-part complete string, then a three-part cyclic string
         // involving an uncompacted list of chars.
 
-        wam.machine_st.heap.allocate_pstr("abc ").unwrap();
+        wam.machine_st.heap.allocate_pstr(b"abc ").unwrap();
 
         wam.machine_st.heap.push_cell(heap_loc_as_cell!(1)).unwrap();
         wam.machine_st.heap.push_cell(pstr_loc_as_cell!(0)).unwrap();
@@ -2867,7 +2845,7 @@ mod tests {
         }
 
         wam.machine_st.heap[1] = pstr_loc_as_cell!(heap_index!(3));
-        wam.machine_st.heap.allocate_pstr("def").unwrap();
+        wam.machine_st.heap.allocate_pstr(b"def").unwrap();
 
         wam.machine_st.heap.push_cell(heap_loc_as_cell!(4)).unwrap();
         wam.machine_st.heap.push_cell(pstr_loc_as_cell!(0)).unwrap();
@@ -3304,7 +3282,7 @@ mod tests {
         // two-part complete string, then a three-part cyclic string
         // involving an uncompacted list of chars.
 
-        wam.machine_st.heap.allocate_pstr("abc ").unwrap();
+        wam.machine_st.heap.allocate_pstr(b"abc ").unwrap();
 
         wam.machine_st.heap.push_cell(heap_loc_as_cell!(1)).unwrap();
         wam.machine_st.heap.push_cell(pstr_loc_as_cell!(0)).unwrap();
@@ -3327,7 +3305,7 @@ mod tests {
         wam.machine_st.heap[2] = heap_loc_as_cell!(2);
         assert_eq!(wam.machine_st.heap.cell_len(), 3);
 
-        wam.machine_st.heap.allocate_pstr("def").unwrap();
+        wam.machine_st.heap.allocate_pstr(b"def").unwrap();
         assert_eq!(wam.machine_st.heap.cell_len(), 4);
 
         wam.machine_st.heap.push_cell(pstr_loc_as_cell!(0)).unwrap();

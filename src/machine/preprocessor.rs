@@ -37,7 +37,7 @@ fn setup_op_decl(mut terms: Vec<Term>) -> Result<OpDecl, CompilationError> {
         other => {
             return Err(CompilationError::InvalidDirective(
                 DirectiveError::InvalidOpDeclSpecDomain(other),
-            ))
+            ));
         }
     };
 
@@ -82,7 +82,7 @@ fn setup_op_decl(mut terms: Vec<Term>) -> Result<OpDecl, CompilationError> {
 
 fn setup_predicate_indicator(term: &mut Term) -> Result<PredicateKey, CompilationError> {
     match term {
-        Term::Clause(_, slash, ref mut terms)
+        Term::Clause(_, slash, terms)
             if (*slash == atom!("/") || *slash == atom!("//")) && terms.len() == 2 =>
         {
             let arity = terms.pop().unwrap();
@@ -127,19 +127,12 @@ fn setup_module_export(mut term: Term) -> Result<ModuleExport, CompilationError>
         })
 }
 
-pub(crate) fn build_rule_body(vars: &[Term], body_term: Term) -> Term {
-    let head_term = Term::Clause(Cell::default(), atom!(""), vars.to_vec());
-    let rule = vec![head_term, body_term];
-
-    Term::Clause(Cell::default(), atom!(":-"), rule)
-}
-
 pub(super) fn setup_module_export_list(
     mut export_list: Term,
 ) -> Result<Vec<ModuleExport>, CompilationError> {
     let mut exports = vec![];
 
-    while let Term::Cons(_, t1, t2) = export_list {
+    while let Term::ConsCell(_, t1, t2) = export_list {
         let module_export = setup_module_export(*t1)?;
 
         exports.push(module_export);
@@ -197,7 +190,7 @@ fn setup_qualified_import(mut terms: Vec<Term>) -> Result<UseModuleExport, Compi
 
     let mut exports = IndexSet::new();
 
-    while let Term::Cons(_, t1, t2) = export_list {
+    while let Term::ConsCell(_, t1, t2) = export_list {
         exports.insert(setup_module_export(*t1)?);
         export_list = *t2;
     }
@@ -246,7 +239,7 @@ fn setup_qualified_import(mut terms: Vec<Term>) -> Result<UseModuleExport, Compi
  * +    (mode declarations under the mode syntax, which currently have no effect)
  * -
  * ?
-*/
+ */
 
 fn setup_meta_predicate<'a, LS: LoadState<'a>>(
     mut terms: Vec<Term>,
@@ -316,6 +309,37 @@ fn setup_meta_predicate<'a, LS: LoadState<'a>>(
     }
 }
 
+fn setup_indexing(mut terms: Vec<Term>) -> Result<(Atom, Vec<IndexingSpec>), CompilationError> {
+    fn get_indexing_specs(terms: &mut [Term]) -> Result<Vec<IndexingSpec>, CompilationError> {
+        let mut indexing_specs = vec![];
+
+        for indexing in terms.iter_mut() {
+            match indexing {
+                Term::Literal(_, Literal::Atom(indexing_spec)) => {
+                    let meta_spec = match indexing_spec {
+                        atom!("+") => IndexingSpec::InstOnly,
+                        atom!("-") => IndexingSpec::NoIndexing,
+                        _ => return Err(CompilationError::InvalidIndexingDecl),
+                    };
+
+                    indexing_specs.push(meta_spec);
+                }
+                _ => {
+                    return Err(CompilationError::InvalidIndexingDecl);
+                }
+            }
+        }
+
+        Ok(indexing_specs)
+    }
+
+    match terms.pop().unwrap() {
+        Term::Clause(_, name, mut terms) => Ok((name, get_indexing_specs(&mut terms)?)),
+        Term::Literal(_, Literal::Atom(name)) => Ok((name, vec![])),
+        _ => Err(CompilationError::InvalidIndexingDecl),
+    }
+}
+
 pub(super) fn setup_declaration<'a, LS: LoadState<'a>>(
     loader: &mut Loader<'a, LS>,
     mut terms: Vec<Term>,
@@ -343,6 +367,10 @@ pub(super) fn setup_declaration<'a, LS: LoadState<'a>>(
                 let (module_name, name, meta_specs) = setup_meta_predicate(terms, loader)?;
                 Ok(Declaration::MetaPredicate(module_name, name, meta_specs))
             }
+            (atom!("indexing"), 1) => {
+                let (name, indexing_specs) = setup_indexing(terms)?;
+                Ok(Declaration::Indexing(name, indexing_specs))
+            }
             _ => Err(CompilationError::InvalidDirective(
                 DirectiveError::InvalidDirective(name, terms.len()),
             )),
@@ -362,104 +390,102 @@ fn build_meta_predicate_clause<'a, LS: LoadState<'a>>(
     let mut arg_terms = Vec::with_capacity(terms.len());
 
     for (term, meta_spec) in terms.into_iter().zip(meta_specs.iter()) {
-        if let MetaSpec::RequiresExpansionWithArgument(supp_args) = meta_spec {
-            if let Some(name) = term.name() {
-                if name == atom!("$call") {
-                    arg_terms.push(term);
-                    continue;
-                }
-
-                let arity = term.arity();
-
-                fn get_qualified_name(
-                    module_term: &Term,
-                    qualified_term: &Term,
-                ) -> Option<(Atom, Atom)> {
-                    if let Term::Literal(_, Literal::Atom(module_name)) = module_term {
-                        if let Some(name) = qualified_term.name() {
-                            return Some((*module_name, name));
-                        }
-                    }
-
-                    None
-                }
-
-                fn identity_fn(_module_name: Atom, term: Term) -> Term {
-                    term
-                }
-
-                fn tag_with_module_name(module_name: Atom, term: Term) -> Term {
-                    Term::Clause(
-                        Cell::default(),
-                        atom!(":"),
-                        vec![
-                            Term::Literal(Cell::default(), Literal::Atom(module_name)),
-                            term,
-                        ],
-                    )
-                }
-
-                let process_term: fn(Atom, Term) -> Term;
-
-                let (module_name, key, term) = match term {
-                    Term::Clause(cell, atom!(":"), mut terms) if terms.len() == 2 => {
-                        if let Some((module_name, name)) = get_qualified_name(&terms[0], &terms[1])
-                        {
-                            process_term = tag_with_module_name;
-                            (
-                                module_name,
-                                (name, terms[1].arity() + supp_args),
-                                terms.pop().unwrap(),
-                            )
-                        } else {
-                            arg_terms.push(Term::Clause(cell, atom!(":"), terms));
-                            continue;
-                        }
-                    }
-                    term => {
-                        process_term = identity_fn;
-                        (module_name, (name, arity + supp_args), term)
-                    }
-                };
-
-                let term = match term {
-                    Term::Clause(cell, name, mut terms) => {
-                        if let Some(Term::Literal(_, Literal::CodeIndexOffset(_))) = terms.last() {
-                            arg_terms
-                                .push(process_term(module_name, Term::Clause(cell, name, terms)));
-
-                            continue;
-                        }
-
-                        let idx = loader.get_or_insert_qualified_code_index(module_name, key);
-
-                        terms.push(Term::Literal(
-                            Cell::default(),
-                            Literal::CodeIndexOffset(idx.into()),
-                        ));
-                        process_term(module_name, Term::Clause(cell, name, terms))
-                    }
-                    Term::Literal(cell, Literal::Atom(name)) => {
-                        let idx = loader.get_or_insert_qualified_code_index(module_name, key);
-
-                        process_term(
-                            module_name,
-                            Term::Clause(
-                                cell,
-                                name,
-                                vec![Term::Literal(
-                                    Cell::default(),
-                                    Literal::CodeIndexOffset(idx.into()),
-                                )],
-                            ),
-                        )
-                    }
-                    term => term,
-                };
-
+        if let MetaSpec::RequiresExpansionWithArgument(supp_args) = meta_spec
+            && let Some(name) = term.name()
+        {
+            if name == atom!("$call") {
                 arg_terms.push(term);
                 continue;
             }
+
+            let arity = term.arity();
+
+            fn get_qualified_name(
+                module_term: &Term,
+                qualified_term: &Term,
+            ) -> Option<(Atom, Atom)> {
+                if let Term::Literal(_, Literal::Atom(module_name)) = module_term
+                    && let Some(name) = qualified_term.name()
+                {
+                    return Some((*module_name, name));
+                }
+
+                None
+            }
+
+            fn identity_fn(_module_name: Atom, term: Term) -> Term {
+                term
+            }
+
+            fn tag_with_module_name(module_name: Atom, term: Term) -> Term {
+                Term::Clause(
+                    Cell::default(),
+                    atom!(":"),
+                    vec![
+                        Term::Literal(Cell::default(), Literal::Atom(module_name)),
+                        term,
+                    ],
+                )
+            }
+
+            let process_term: fn(Atom, Term) -> Term;
+
+            let (module_name, key, term) = match term {
+                Term::Clause(cell, atom!(":"), mut terms) if terms.len() == 2 => {
+                    if let Some((module_name, name)) = get_qualified_name(&terms[0], &terms[1]) {
+                        process_term = tag_with_module_name;
+                        (
+                            module_name,
+                            (name, terms[1].arity() + supp_args),
+                            terms.pop().unwrap(),
+                        )
+                    } else {
+                        arg_terms.push(Term::Clause(cell, atom!(":"), terms));
+                        continue;
+                    }
+                }
+                term => {
+                    process_term = identity_fn;
+                    (module_name, (name, arity + supp_args), term)
+                }
+            };
+
+            let term = match term {
+                Term::Clause(cell, name, mut terms) => {
+                    if let Some(Term::Literal(_, Literal::CodeIndexOffset(_))) = terms.last() {
+                        arg_terms.push(process_term(module_name, Term::Clause(cell, name, terms)));
+
+                        continue;
+                    }
+
+                    let idx = loader.get_or_insert_qualified_code_index(module_name, key);
+
+                    terms.push(Term::Literal(
+                        Cell::default(),
+                        Literal::CodeIndexOffset(idx.into()),
+                    ));
+                    process_term(module_name, Term::Clause(cell, name, terms))
+                }
+                Term::Literal(cell, Literal::Atom(name)) => {
+                    let idx = loader.get_or_insert_qualified_code_index(module_name, key);
+
+                    process_term(
+                        module_name,
+                        Term::Clause(
+                            cell,
+                            name,
+                            vec![Term::Literal(
+                                Cell::default(),
+                                Literal::CodeIndexOffset(idx.into()),
+                            )],
+                        ),
+                    )
+                }
+                term => term,
+            };
+
+            arg_terms.push(term);
+            continue;
         }
 
         arg_terms.push(term);
@@ -565,7 +591,6 @@ impl Preprocessor {
         body: Term,
     ) -> Result<(Rule, VarData), CompilationError> {
         let classifier = VariableClassifier::new(self.settings.default_call_policy());
-
         let (head, clauses, var_data) = classifier.classify_rule(loader, head, body)?;
 
         match head {

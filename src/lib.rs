@@ -9,9 +9,9 @@ extern crate static_assertions;
 pub(crate) mod macros;
 #[macro_use]
 pub(crate) mod atom_table;
+pub(crate) mod offset_table;
 #[macro_use]
 pub(crate) mod arena;
-pub(crate) mod offset_table;
 #[macro_use]
 pub(crate) mod parser;
 #[macro_use]
@@ -28,6 +28,7 @@ pub(crate) mod heap_print;
 #[cfg(feature = "http")]
 mod http;
 mod indexing;
+mod indexing_iter;
 mod variable_records;
 
 #[macro_use]
@@ -43,9 +44,9 @@ mod targets;
 pub(crate) mod types;
 
 // Re-exports
+pub use machine::Machine;
 pub use machine::config::*;
 pub use machine::lib_machine::*;
-pub use machine::Machine;
 
 #[cfg(target_arch = "wasm32")]
 pub mod wasm;
@@ -54,6 +55,8 @@ pub mod wasm;
 /// The entry point for the Scryer Prolog CLI.
 pub fn run_binary() -> std::process::ExitCode {
     use crate::atom_table::Atom;
+
+    #[cfg(feature = "repl")]
     use crate::machine::INTERRUPT;
 
     #[cfg(feature = "repl")]

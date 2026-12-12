@@ -1,7 +1,7 @@
-use crate::arena::*;
 use crate::atom_table::*;
 use crate::parser::ast::*;
 
+use crate::arena::stream_layout::*;
 #[cfg(feature = "ffi")]
 use crate::ffi::{self, FfiError};
 use crate::forms::*;
@@ -10,7 +10,6 @@ use crate::machine::heap::AllocError;
 use crate::machine::heap::*;
 use crate::machine::loader::CompilationTarget;
 use crate::machine::machine_state::*;
-use crate::machine::streams::*;
 use crate::machine::system_calls::BrentAlgState;
 use crate::types::*;
 
@@ -20,7 +19,7 @@ pub type MachineStubGen = Box<dyn Fn(&mut MachineState) -> MachineStub>;
 #[derive(Debug)]
 pub(crate) struct MachineError {
     stub: MachineStub,
-    location: Option<(usize, usize)>, // line_num, col_num
+    location: Option<Location>,
 }
 
 // from 7.12.2 b) of 13211-1:1995
@@ -169,18 +168,11 @@ impl PermissionError for HeapCellValue {
     ) -> MachineError {
         let cell = read_heap_cell!(self,
             (HeapCellValueTag::Cons, ptr) => {
-                match_untyped_arena_ptr!(ptr,
-                    (ArenaHeaderTag::Stream, stream) => {
-                        if let Some(alias) = stream.options().get_alias() {
-                            atom_as_cell!(alias)
-                        } else {
-                            self
-                        }
-                    }
-                    _ => {
-                        self
-                    }
-                )
+                if let Some(stream) = Stream::from_tag(ptr) && let Some(alias) = stream.options.get_alias() {
+                    atom_as_cell!(alias)
+                } else {
+                    self
+                }
             }
             _ => {
                 self
@@ -299,7 +291,7 @@ impl DomainError for ffi::Value {
     }
 }
 
-#[inline(always)]
+#[inline]
 pub(super) fn functor_stub(name: Atom, arity: usize) -> MachineStub {
     functor!(atom!("/"), [atom_as_cell(name), fixnum(arity)])
 }
@@ -538,6 +530,14 @@ impl MachineState {
                 let culprit = functor!(atom!("/"), [literal(cell), fixnum(arity)]);
                 self.type_error(ValidType::Evaluable, culprit)
             }
+            ArithmeticError::NonEvaluableStream(stream) => self.type_error(
+                ValidType::Evaluable,
+                functor!(atom!("stream"), [stream(stream)]),
+            ),
+            ArithmeticError::NonEvaluableProcess(process) => self.type_error(
+                ValidType::Evaluable,
+                functor!(atom!("process"), [process(process)]),
+            ),
             ArithmeticError::UninstantiatedVar => self.instantiation_error(),
         }
     }
@@ -625,6 +625,7 @@ impl MachineState {
                     stub,
                 )
             }
+            SessionError::UnexpectedSubterm => self.representation_error(RepFlag::Term),
         }
     }
 
@@ -737,10 +738,13 @@ impl MachineState {
             FfiError::LayoutError => self.representation_error(RepFlag::FfiLayout),
             FfiError::UnsupportedTypedef => self.representation_error(RepFlag::FfiLayout),
             FfiError::UnsupportedAbi => self.representation_error(RepFlag::FfiAbi),
-            FfiError::VoidArgumentType => self.domain_error(
+            FfiError::UnsupportedArgumentType(None) => self.domain_error(
                 DomainErrorType::FfiArgumentType,
-                atom_as_cell!(atom!("void")),
+                atom_as_cell!(atom!("unknown")),
             ),
+            FfiError::UnsupportedArgumentType(Some(kind)) => {
+                self.domain_error(DomainErrorType::FfiArgumentType, atom_as_cell!(kind))
+            }
             FfiError::CStrFieldType => self.domain_error(
                 DomainErrorType::NonCStrFfiArgumentType,
                 atom_as_cell!(atom!("cstr")),
@@ -749,18 +753,20 @@ impl MachineState {
                 DomainErrorType::NonNullPtr,
                 fixnum_as_cell!(Fixnum::build_with(0)),
             ),
+            FfiError::Other => self.unreachable_error(),
         }
     }
 
     pub(super) fn error_form(&mut self, err: MachineError, src: MachineStub) -> MachineStub {
-        if let Some((line_num, _col_num)) = err.location {
+        if let Some(location) = err.location {
+            let line = location.line();
             functor!(
                 atom!("error"),
                 [
                     functor((err.stub)),
                     functor(
                         (atom!(":")),
-                        [functor(src), number(line_num, (&mut self.arena))]
+                        [functor(src), number(line, (&mut self.arena))]
                     )
                 ]
             )
@@ -772,7 +778,9 @@ impl MachineState {
     // throw an error pre-allocated in the heap
     pub(super) fn throw_resource_error(&mut self, err: AllocError) {
         if self.throwing_resource_error {
-            panic!("attempted to throw `error(resource_error(memory), [])` while attempting to throw `error(resource_error(memory), [])`");
+            panic!(
+                "attempted to throw `error(resource_error(memory), [])` while attempting to throw `error(resource_error(memory), [])`"
+            );
         }
         self.throwing_resource_error = true;
 
@@ -810,6 +818,7 @@ pub enum CompilationError {
     InadmissibleFact,
     InadmissibleQueryTerm,
     InvalidDirective(DirectiveError),
+    InvalidIndexingDecl,
     InvalidMetaPredicateDecl,
     InvalidModuleDecl,
     InvalidModuleExport,
@@ -853,9 +862,9 @@ impl From<ParserError> for CompilationError {
 }
 
 impl CompilationError {
-    pub(crate) fn line_and_col_num(&self) -> Option<(usize, usize)> {
+    pub(crate) fn line_and_col_num(&self) -> Option<Location> {
         match self {
-            CompilationError::ParserError(err) => err.line_and_col_num(),
+            CompilationError::ParserError(err) => err.location(),
             _ => None,
         }
     }
@@ -877,6 +886,9 @@ impl CompilationError {
             CompilationError::InvalidDirective(_) => {
                 functor!(atom!("directive_error"))
             }
+            CompilationError::InvalidIndexingDecl => {
+                functor!(atom!("invalid_indexing_decl"))
+            }
             CompilationError::InvalidMetaPredicateDecl => {
                 functor!(atom!("invalid_meta_predicate_decl"))
             }
@@ -895,7 +907,7 @@ impl CompilationError {
             CompilationError::InvalidUseModuleDecl => {
                 functor!(atom!("invalid_use_module_declaration"))
             }
-            CompilationError::ParserError(ref err) => {
+            CompilationError::ParserError(err) => {
                 functor!(err.as_atom())
             }
             CompilationError::FiniteMemoryInHeap(_) => {
@@ -932,6 +944,7 @@ impl Permission {
 }
 
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(feature = "ffi"), expect(dead_code))]
 pub(crate) enum DomainErrorType {
     IOMode,
     NotLessThanZero,
@@ -982,6 +995,7 @@ impl DomainErrorType {
 
 // from 7.12.2 f) of 13211-1:1995
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(feature = "ffi"), expect(dead_code))]
 pub(crate) enum RepFlag {
     Character,
     CharacterCode,
@@ -1173,6 +1187,7 @@ impl MachineState {
 }
 
 #[derive(Debug)]
+#[cfg_attr(not(feature = "ffi"), expect(dead_code))]
 pub enum ExistenceError {
     Module(Atom),
     ModuleSource(ModuleSource),
@@ -1202,6 +1217,7 @@ pub enum SessionError {
     NamelessEntry,
     OpIsInfixAndPostFix(Atom),
     PredicateNotMultifileOrDiscontiguous(CompilationTarget, PredicateKey),
+    UnexpectedSubterm,
 }
 
 impl From<std::io::Error> for SessionError {

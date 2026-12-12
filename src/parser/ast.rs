@@ -1,10 +1,7 @@
-#![allow(clippy::new_without_default)] // annotating structs annotated with #[bitfield] doesn't work
-#![allow(unused_parens)] // see mthom/scryer-prolog#3092 and rust-lang/rust#147126
-
-use crate::arena::*;
+use crate::arena::alloc::*;
+use crate::arena::stream_layout::Stream;
 use crate::atom_table::*;
 use crate::offset_table::*;
-use crate::parser::char_reader::*;
 use crate::types::HeapCellValueTag;
 
 use std::cell::{Cell, Ref, RefCell, RefMut};
@@ -15,6 +12,7 @@ use std::io::{Error as IOError, ErrorKind};
 use std::ops::Not;
 use std::ops::RangeInclusive;
 use std::ops::{Deref, Neg};
+use std::process::Child;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::vec::Vec;
@@ -23,9 +21,9 @@ use dashu::Integer;
 use dashu::Rational;
 use fxhash::FxBuildHasher;
 use indexmap::IndexMap;
+use modular_bitfield::error::OutOfBounds;
+use modular_bitfield::prelude::*;
 use ordered_float::OrderedFloat;
-use scryer_modular_bitfield::error::OutOfBounds;
-use scryer_modular_bitfield::prelude::*;
 
 pub type Specifier = u32;
 
@@ -82,7 +80,7 @@ impl OpDeclSpec {
         matches!(self, Self::XFX | Self::YFX | Self::FX)
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn fixity(self) -> Fixity {
         match self {
             XFY | XFX | YFX => Fixity::In,
@@ -142,6 +140,7 @@ pub const DELIMITER: u32 = 0x0100;
 pub const TERM: u32 = 0x1000;
 pub const LTERM: u32 = 0x3000;
 pub const BTERM: u32 = 0x11000;
+pub const LIST_TERM: u32 = 0x5000;
 
 pub const NEGATIVE_SIGN: u32 = 0x0200;
 
@@ -366,11 +365,7 @@ impl OpDesc {
 
     #[inline]
     pub fn arity(self) -> usize {
-        if !self.get_spec().is_infix() {
-            1
-        } else {
-            2
-        }
+        if !self.get_spec().is_infix() { 1 } else { 2 }
     }
 }
 
@@ -423,75 +418,106 @@ pub fn default_op_dir() -> OpDir {
 #[derive(Debug, Copy, Clone)]
 pub enum ArithmeticError {
     NonEvaluableFunctor(Literal, usize),
+    NonEvaluableStream(Stream),
+    NonEvaluableProcess(TypedArenaPtr<Child>),
     UninstantiatedVar,
+}
+
+#[derive(Debug, Clone)]
+pub struct Location {
+    pub(super) line: usize,
+    pub(super) column: usize,
+}
+
+impl Location {
+    // beginning of file
+    pub(crate) const BOF: Self = Self { line: 0, column: 0 };
+
+    pub fn line(&self) -> usize {
+        self.line
+    }
+
+    pub fn column(&self) -> usize {
+        self.column
+    }
+
+    pub(in crate::parser) fn incr(&mut self, c: &str) {
+        if c == "\n" {
+            self.line += 1;
+            self.column = 0;
+        } else {
+            self.column += 1;
+        }
+    }
 }
 
 #[allow(dead_code)]
 #[derive(Debug)]
-pub enum ParserError {
-    BackQuotedString(usize, usize),
+pub struct ParserError {
+    pub(crate) location: Option<Location>,
+    pub(crate) kind: ParserErrorKind,
+}
+
+#[allow(dead_code)]
+#[derive(Debug)]
+#[non_exhaustive]
+pub(crate) enum ParserErrorKind {
+    BackQuotedString,
     IO(IOError),
-    IncompleteReduction(usize, usize),
-    InfiniteFloat(usize, usize),
-    InvalidSingleQuotedCharacter(char),
-    LexicalError(lexical::Error),
-    MissingQuote(usize, usize),
-    NonPrologChar(usize, usize),
-    ParseBigInt(usize, usize),
-    UnexpectedChar(char, usize, usize),
+    IncompleteReduction,
+    InfiniteFloat,
+    InvalidSingleQuotedGrapheme(String),
+    ParseFloat,
+    MissingQuote,
+    NonPrologChar,
+    ParseBigInt,
+    UnexpectedGrapheme(String),
     // UnexpectedEOF,
-    Utf8Error(usize, usize),
+    Utf8Error,
 }
 
 impl ParserError {
-    pub fn line_and_col_num(&self) -> Option<(usize, usize)> {
-        match self {
-            &ParserError::BackQuotedString(line_num, col_num)
-            | &ParserError::IncompleteReduction(line_num, col_num)
-            | &ParserError::InfiniteFloat(line_num, col_num)
-            | &ParserError::MissingQuote(line_num, col_num)
-            | &ParserError::NonPrologChar(line_num, col_num)
-            | &ParserError::ParseBigInt(line_num, col_num)
-            | &ParserError::UnexpectedChar(_, line_num, col_num)
-            | &ParserError::Utf8Error(line_num, col_num) => Some((line_num, col_num)),
-            _ => None,
-        }
+    pub(crate) fn location(&self) -> Option<Location> {
+        self.location.as_ref().cloned()
     }
 
-    pub fn as_atom(&self) -> Atom {
-        match self {
-            ParserError::BackQuotedString(..) => atom!("back_quoted_string"),
-            ParserError::IncompleteReduction(..) => atom!("incomplete_reduction"),
-            ParserError::InvalidSingleQuotedCharacter(..) => {
+    pub(crate) fn as_atom(&self) -> Atom {
+        match &self.kind {
+            ParserErrorKind::BackQuotedString => atom!("back_quoted_string"),
+            ParserErrorKind::IncompleteReduction => atom!("incomplete_reduction"),
+            ParserErrorKind::InvalidSingleQuotedGrapheme(..) => {
                 atom!("invalid_single_quoted_character")
             }
-            ParserError::InfiniteFloat(..) => {
+            ParserErrorKind::InfiniteFloat => {
                 atom!("infinite_float")
             }
-            ParserError::IO(e) if e.kind() == ErrorKind::UnexpectedEof => {
+            ParserErrorKind::IO(e) if e.kind() == ErrorKind::UnexpectedEof => {
                 atom!("unexpected_end_of_file")
             }
-            ParserError::IO(e) if e.kind() == ErrorKind::InvalidData => {
+            ParserErrorKind::IO(e) if e.kind() == ErrorKind::InvalidData => {
                 atom!("invalid_data")
             }
-            ParserError::IO(_) => atom!("input_output_error"),
-            ParserError::LexicalError(_) => atom!("lexical_error"),
-            ParserError::MissingQuote(..) => atom!("missing_quote"),
-            ParserError::NonPrologChar(..) => atom!("non_prolog_character"),
-            ParserError::ParseBigInt(..) => atom!("cannot_parse_big_int"),
-            ParserError::UnexpectedChar(..) => atom!("unexpected_char"),
-            ParserError::Utf8Error(..) => atom!("utf8_conversion_error"),
+            ParserErrorKind::IO(_) => atom!("input_output_error"),
+            ParserErrorKind::ParseFloat => atom!("parse_float"),
+            ParserErrorKind::MissingQuote => atom!("missing_quote"),
+            ParserErrorKind::NonPrologChar => atom!("non_prolog_character"),
+            ParserErrorKind::ParseBigInt => atom!("cannot_parse_big_int"),
+            ParserErrorKind::UnexpectedGrapheme(..) => atom!("unexpected_char"),
+            ParserErrorKind::Utf8Error => atom!("utf8_conversion_error"),
         }
     }
 
     #[inline]
-    pub fn unexpected_eof() -> Self {
-        ParserError::IO(std::io::Error::from(ErrorKind::UnexpectedEof))
+    pub(crate) fn unexpected_eof() -> Self {
+        ParserError {
+            location: None,
+            kind: ParserErrorKind::IO(std::io::Error::from(ErrorKind::UnexpectedEof)),
+        }
     }
 
     #[inline]
-    pub fn is_unexpected_eof(&self) -> bool {
-        if let ParserError::IO(e) = self {
+    pub(crate) fn is_unexpected_eof(&self) -> bool {
+        if let ParserErrorKind::IO(e) = &self.kind {
             e.kind() == ErrorKind::UnexpectedEof
         } else {
             false
@@ -499,24 +525,11 @@ impl ParserError {
     }
 }
 
-impl From<lexical::Error> for ParserError {
-    fn from(e: lexical::Error) -> ParserError {
-        ParserError::LexicalError(e)
-    }
-}
-
 impl From<IOError> for ParserError {
     fn from(e: IOError) -> ParserError {
-        ParserError::IO(e)
-    }
-}
-
-impl From<&IOError> for ParserError {
-    fn from(error: &IOError) -> ParserError {
-        if error.get_ref().filter(|e| e.is::<BadUtf8Error>()).is_some() {
-            ParserError::Utf8Error(0, 0)
-        } else {
-            ParserError::IO(error.kind().into())
+        ParserError {
+            location: None,
+            kind: ParserErrorKind::IO(e),
         }
     }
 }
@@ -605,6 +618,7 @@ mod private {
     impl<T: FitsInFixnumSeal> MightNotFitInFixnumSeal for T {}
     impl MightNotFitInFixnumSeal for i64 {}
     impl MightNotFitInFixnumSeal for u64 {}
+    impl MightNotFitInFixnumSeal for u128 {}
     impl MightNotFitInFixnumSeal for &Integer {}
     impl MightNotFitInFixnumSeal for Integer {}
     impl MightNotFitInFixnumSeal for usize {}
@@ -671,7 +685,7 @@ impl Fixnum {
 
     #[inline]
     pub fn get_tag(&self) -> HeapCellValueTag {
-        use scryer_modular_bitfield::Specifier;
+        use modular_bitfield::Specifier;
         HeapCellValueTag::from_bytes(self.tag()).unwrap()
     }
 
@@ -728,30 +742,6 @@ pub enum Literal {
     F64(F64Offset, OrderedFloat<f64>),
 }
 
-/*
-impl From<F64Ptr<'_>> for Literal {
-    #[inline(always)]
-    fn from(ptr: F64Ptr) -> Literal {
-        Literal::Float(ptr.as_offset())
-    }
-}
-
-impl fmt::Display for Literal {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            Literal::Atom(ref atom) => {
-                write!(f, "{}", atom.flat_index())
-            }
-            Literal::CodeIndexOffset(i) => write!(f, "{}", *i),
-            Literal::Fixnum(n) => write!(f, "{}", n.get_num()),
-            Literal::Integer(ref n) => write!(f, "{}", n),
-            Literal::Rational(ref n) => write!(f, "{}", n),
-            Literal::FloatOffset(ref n) => write!(f, "{}", *n),
-        }
-    }
-}
-*/
-
 impl Literal {
     pub fn as_atom(&self, atom_tbl: &Arc<AtomTable>) -> Option<Atom> {
         match self {
@@ -765,7 +755,7 @@ impl Literal {
 pub struct VarPtr(Rc<RefCell<Var>>);
 
 impl Hash for VarPtr {
-    #[inline(always)]
+    #[inline]
     fn hash<H: Hasher>(&self, hasher: &mut H) {
         self.borrow().hash(hasher)
     }
@@ -774,19 +764,19 @@ impl Hash for VarPtr {
 impl Deref for VarPtr {
     type Target = RefCell<Var>;
 
-    #[inline(always)]
+    #[inline]
     fn deref(&self) -> &Self::Target {
         self.0.deref()
     }
 }
 
 impl VarPtr {
-    #[inline(always)]
+    #[inline]
     pub(crate) fn borrow(&self) -> Ref<'_, Var> {
         self.0.borrow()
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn borrow_mut(&self) -> RefMut<'_, Var> {
         self.0.borrow_mut()
     }
@@ -805,21 +795,21 @@ impl VarPtr {
 }
 
 impl From<Var> for VarPtr {
-    #[inline(always)]
+    #[inline]
     fn from(value: Var) -> VarPtr {
         VarPtr(Rc::new(RefCell::new(value)))
     }
 }
 
 impl From<String> for VarPtr {
-    #[inline(always)]
+    #[inline]
     fn from(value: String) -> VarPtr {
         VarPtr::from(Var::from(value))
     }
 }
 
 impl From<&str> for VarPtr {
-    #[inline(always)]
+    #[inline]
     fn from(value: &str) -> VarPtr {
         VarPtr::from(value.to_owned())
     }
@@ -833,14 +823,14 @@ pub enum Var {
 }
 
 impl From<String> for Var {
-    #[inline(always)]
+    #[inline]
     fn from(value: String) -> Var {
         Var::Named(Rc::new(value))
     }
 }
 
 impl From<&str> for Var {
-    #[inline(always)]
+    #[inline]
     fn from(value: &str) -> Var {
         Var::Named(Rc::new(value.to_owned()))
     }
@@ -848,7 +838,7 @@ impl From<&str> for Var {
 
 impl Var {
     #[allow(clippy::inherent_to_string)]
-    #[inline(always)]
+    #[inline]
     pub fn to_string(&self) -> String {
         match self {
             Var::InSitu(n) | Var::Generated(n) => format!("_{n}"),
@@ -861,19 +851,23 @@ impl Var {
 pub enum Term {
     AnonVar,
     Clause(Cell<RegType>, Atom, Vec<Term>),
-    Cons(Cell<RegType>, Box<Term>, Box<Term>),
+    ConsCell(Cell<RegType>, Box<Term>, Box<Term>),
     Literal(Cell<RegType>, Literal),
     // PartialString wraps a String in anticipation of it absorbing
     // other PartialString variants in as_partial_string.
     PartialString(Cell<RegType>, Rc<String>, Box<Term>),
     CompleteString(Cell<RegType>, Rc<String>),
     Var(Cell<VarReg>, VarPtr),
+    // these variants are constructible only when buildings Term's
+    // from the heap since they have no syntactic representation.
+    Stream(Cell<RegType>, Stream),
+    Process(Cell<RegType>, TypedArenaPtr<Child>),
 }
 
 impl Term {
     pub fn first_arg(&self) -> Option<&Term> {
         match self {
-            Term::Clause(_, _, ref terms) => terms.first(),
+            Term::Clause(_, _, terms) => terms.first(),
             _ => None,
         }
     }
@@ -888,14 +882,14 @@ impl Term {
 
     pub fn arity(&self) -> usize {
         match self {
-            Term::Clause(_, _, ref child_terms, ..) => child_terms.len(),
+            Term::Clause(_, _, child_terms, ..) => child_terms.len(),
             _ => 0,
         }
     }
 }
 
 pub(crate) fn unfold_by_str_once(term: &mut Term, s: Atom) -> Option<(Term, Term)> {
-    if let Term::Clause(_, ref name, ref mut subterms) = term {
+    if let &mut Term::Clause(_, ref name, ref mut subterms) = term {
         if let Some(Term::Literal(_, Literal::CodeIndexOffset(_))) = subterms.last() {
             subterms.pop();
         }

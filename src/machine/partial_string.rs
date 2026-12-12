@@ -5,13 +5,42 @@ use crate::machine::machine_errors::CycleSearchResult;
 use crate::machine::system_calls::BrentAlgState;
 use crate::types::*;
 
+trait StepperImpl {
+    fn step<'a>(&self, iter: &mut HeapPStrIter<'a>) -> Option<PStrIteratee>;
+    fn is_cyclic(&self) -> bool;
+}
+
+struct PreCycleDiscoverStepper;
+
+impl StepperImpl for PreCycleDiscoverStepper {
+    fn step<'a>(&self, iter: &mut HeapPStrIter<'a>) -> Option<PStrIteratee> {
+        iter.pre_cycle_discovery_stepper()
+    }
+
+    fn is_cyclic(&self) -> bool {
+        false
+    }
+}
+
+struct PostCycleDiscoverStepper;
+
+impl StepperImpl for PostCycleDiscoverStepper {
+    fn step<'a>(&self, iter: &mut HeapPStrIter<'a>) -> Option<PStrIteratee> {
+        iter.post_cycle_discovery_stepper()
+    }
+
+    fn is_cyclic(&self) -> bool {
+        true
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct HeapPStrIter<'a> {
     pub heap: &'a Heap,
     // pub focus: HeapCellValue,
     orig_focus: usize,
     brent_st: BrentAlgState,
-    stepper: fn(&mut HeapPStrIter<'a>) -> Option<PStrIteratee>,
+    stepper: &'static dyn StepperImpl,
 }
 
 struct PStrIterStep {
@@ -19,9 +48,9 @@ struct PStrIterStep {
     next_hare: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum PStrIteratee {
-    Char { heap_loc: usize, value: char },
+    Char { value: char },
     PStrSlice { slice_loc: usize, slice_len: usize },
 }
 
@@ -33,11 +62,11 @@ impl<'a> HeapPStrIter<'a> {
             heap,
             orig_focus,
             brent_st: BrentAlgState::new(orig_focus),
-            stepper: HeapPStrIter::pre_cycle_discovery_stepper,
+            stepper: &PreCycleDiscoverStepper,
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn focus(&self) -> usize {
         self.brent_st.hare
     }
@@ -69,7 +98,7 @@ impl<'a> HeapPStrIter<'a> {
 
         while let Some(iteratee) = self.next() {
             match iteratee {
-                PStrIteratee::Char { value: c, .. } => {
+                PStrIteratee::Char { value: c } => {
                     buf.push(c);
                 }
                 PStrIteratee::PStrSlice {
@@ -104,7 +133,7 @@ impl<'a> HeapPStrIter<'a> {
                     );
 
                     return value.as_char().map(|c| PStrIterStep {
-                        iteratee: PStrIteratee::Char { heap_loc: curr_hare, value: c },
+                        iteratee: PStrIteratee::Char { value: c },
                         next_hare: h+1,
                     }).ok_or(curr_hare)
                 }
@@ -119,7 +148,7 @@ impl<'a> HeapPStrIter<'a> {
                         );
 
                         value.as_char().map(|c| PStrIterStep {
-                            iteratee: PStrIteratee::Char { heap_loc: curr_hare, value: c },
+                            iteratee: PStrIteratee::Char { value: c },
                             next_hare: s+2,
                         }).ok_or(curr_hare)
                     } else {
@@ -161,7 +190,7 @@ impl<'a> HeapPStrIter<'a> {
                 debug_assert!(matches!(cycle_result, CycleSearchResult::Cyclic { .. }));
 
                 self.walk_hare_to_cycle_end();
-                self.stepper = HeapPStrIter::post_cycle_discovery_stepper;
+                self.stepper = &PostCycleDiscoverStepper;
             }
             None => {
                 // self.focus = self.heap[next_hare];
@@ -194,16 +223,16 @@ impl<'a> HeapPStrIter<'a> {
     }
 
     pub(crate) fn is_cyclic(&self) -> bool {
-        self.stepper as usize == Self::post_cycle_discovery_stepper as usize
+        self.stepper.is_cyclic()
     }
 }
 
-impl<'a> Iterator for HeapPStrIter<'a> {
+impl Iterator for HeapPStrIter<'_> {
     type Item = PStrIteratee;
 
-    #[inline(always)]
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        (self.stepper)(self)
+        self.stepper.step(self)
     }
 }
 
@@ -213,13 +242,12 @@ mod test {
     use crate::machine::mock_wam::*;
 
     #[test]
-    #[cfg_attr(miri, ignore = "it takes too long to run")]
     fn pstr_iter_tests() {
         let mut wam = MockWAM::new();
 
         let init_len = wam.machine_st.heap.cell_len();
 
-        let pstr_cell = wam.machine_st.heap.allocate_pstr("abc ").unwrap();
+        let pstr_cell = wam.machine_st.heap.allocate_pstr(b"abc ").unwrap();
         wam.machine_st
             .heap
             .push_cell(empty_list_as_cell!())
@@ -247,7 +275,7 @@ mod test {
 
         wam.machine_st.heap[init_len + 1] = pstr_loc_as_cell!(heap_index!(init_len + 2));
 
-        wam.machine_st.heap.allocate_pstr("def").unwrap();
+        wam.machine_st.heap.allocate_pstr(b"def").unwrap();
         let h = wam.machine_st.heap.cell_len();
 
         wam.machine_st.heap.push_cell(heap_loc_as_cell!(h)).unwrap();
@@ -312,7 +340,7 @@ mod test {
 
         wam.machine_st.heap.clear();
 
-        let pstr_cell = wam.machine_st.heap.allocate_cstr("abc").unwrap();
+        let pstr_cell = wam.machine_st.heap.allocate_cstr(b"abc").unwrap();
         let start = wam.machine_st.heap.cell_len();
 
         let mut writer = wam.machine_st.heap.reserve(16).unwrap();
@@ -332,15 +360,15 @@ mod test {
 
         unify!(wam.machine_st, pstr_cell, heap_loc_as_cell!(2));
 
-        assert_eq!(wam.machine_st.heap[1 + start], char_as_cell!('a'));
-        assert_eq!(wam.machine_st.heap[3 + start], char_as_cell!('b'));
-        assert_eq!(wam.machine_st.heap[5 + start], char_as_cell!('c'));
+        assert_eq!(wam.machine_st.heap[1 + start], codepoint_as_cell!('a'));
+        assert_eq!(wam.machine_st.heap[3 + start], codepoint_as_cell!('b'));
+        assert_eq!(wam.machine_st.heap[5 + start], codepoint_as_cell!('c'));
 
         // test "abc" = [X,Y,Z|D].
 
         wam.machine_st.heap.clear();
 
-        let pstr_cell = wam.machine_st.heap.allocate_cstr("abc").unwrap();
+        let pstr_cell = wam.machine_st.heap.allocate_cstr(b"abc").unwrap();
         let start = wam.machine_st.heap.cell_len();
 
         let mut writer = wam.machine_st.heap.reserve(16).unwrap();
@@ -362,23 +390,23 @@ mod test {
 
         assert!(!wam.machine_st.fail);
 
-        assert_eq!(wam.machine_st.heap[3], char_as_cell!('a'),);
-        assert_eq!(wam.machine_st.heap[5], char_as_cell!('b'),);
-        assert_eq!(wam.machine_st.heap[7], char_as_cell!('c'),);
+        assert_eq!(wam.machine_st.heap[3], codepoint_as_cell!('a'),);
+        assert_eq!(wam.machine_st.heap[5], codepoint_as_cell!('b'),);
+        assert_eq!(wam.machine_st.heap[7], codepoint_as_cell!('c'),);
         assert_eq!(wam.machine_st.heap[8], empty_list_as_cell!(),);
 
         // test "d" = [d].
 
         wam.machine_st.heap.clear();
 
-        let pstr_cell = wam.machine_st.heap.allocate_cstr("d").unwrap();
+        let pstr_cell = wam.machine_st.heap.allocate_cstr(b"d").unwrap();
         let start = wam.machine_st.heap.cell_len();
 
         let mut writer = wam.machine_st.heap.reserve(16).unwrap();
 
         writer.write_with(|section| {
             section.push_cell(list_loc_as_cell!(1 + start));
-            section.push_cell(char_as_cell!('d'));
+            section.push_cell(codepoint_as_cell!('d'));
             section.push_cell(empty_list_as_cell!());
         });
 
@@ -390,7 +418,7 @@ mod test {
 
         wam.machine_st.heap.clear();
 
-        let pstr_cell = wam.machine_st.heap.allocate_cstr("abc").unwrap();
+        let pstr_cell = wam.machine_st.heap.allocate_cstr(b"abc").unwrap();
         let start = wam.machine_st.heap.cell_len();
 
         let mut writer = wam.machine_st.heap.reserve(16).unwrap();
@@ -400,7 +428,7 @@ mod test {
             section.push_cell(heap_loc_as_cell!(1 + start));
 
             section.push_cell(list_loc_as_cell!(3 + start));
-            section.push_cell(char_as_cell!('b'));
+            section.push_cell(codepoint_as_cell!('b'));
 
             section.push_cell(list_loc_as_cell!(5 + start));
             section.push_cell(heap_loc_as_cell!(5 + start));
@@ -412,21 +440,21 @@ mod test {
 
         assert!(!wam.machine_st.fail);
 
-        assert_eq!(wam.machine_st.heap[1 + start], char_as_cell!('a'));
-        assert_eq!(wam.machine_st.heap[3 + start], char_as_cell!('b'));
-        assert_eq!(wam.machine_st.heap[5 + start], char_as_cell!('c'));
+        assert_eq!(wam.machine_st.heap[1 + start], codepoint_as_cell!('a'));
+        assert_eq!(wam.machine_st.heap[3 + start], codepoint_as_cell!('b'));
+        assert_eq!(wam.machine_st.heap[5 + start], codepoint_as_cell!('c'));
 
         // test "abcdef" = [a,b,c|X].
 
         wam.machine_st.heap.clear();
 
-        let pstr_cell = wam.machine_st.heap.allocate_cstr("abcdef").unwrap();
+        let pstr_cell = wam.machine_st.heap.allocate_cstr(b"abcdef").unwrap();
         let start = wam.machine_st.heap.cell_len();
 
         let mut writer = wam.machine_st.heap.reserve(16).unwrap();
 
         writer.write_with(|section| {
-            section.push_pstr("abc");
+            section.push_pstr(b"abc");
             let h = section.cell_len(); // h == 3
             section.push_cell(heap_loc_as_cell!(h));
         });
@@ -458,7 +486,7 @@ mod test {
 
         wam.machine_st.heap.clear();
 
-        wam.machine_st.heap.allocate_cstr("abc").unwrap();
+        wam.machine_st.heap.allocate_cstr(b"abc").unwrap();
         let start = wam.machine_st.heap.cell_len();
 
         let mut writer = wam.machine_st.heap.reserve(16).unwrap();
@@ -485,7 +513,7 @@ mod test {
 
         wam.machine_st.heap.clear();
 
-        wam.machine_st.heap.allocate_cstr("a ").unwrap();
+        wam.machine_st.heap.allocate_cstr(b"a ").unwrap();
         let start = wam.machine_st.heap.cell_len();
 
         let mut writer = wam.machine_st.heap.reserve(16).unwrap();
@@ -493,7 +521,7 @@ mod test {
         writer.write_with(|section| {
             section.push_cell(heap_loc_as_cell!(start));
             section.push_cell(list_loc_as_cell!(2 + start));
-            section.push_cell(char_as_cell!(' '));
+            section.push_cell(codepoint_as_cell!(' '));
             section.push_cell(empty_list_as_cell!());
         });
 
@@ -509,13 +537,13 @@ mod test {
 
         wam.machine_st.heap.clear();
 
-        wam.machine_st.heap.allocate_cstr(" a").unwrap();
+        wam.machine_st.heap.allocate_cstr(b" a").unwrap();
         let start = wam.machine_st.heap.cell_len();
 
         let mut writer = wam.machine_st.heap.reserve(16).unwrap();
 
         writer.write_with(|section| {
-            section.push_cell(char_as_cell!(' '));
+            section.push_cell(codepoint_as_cell!(' '));
             section.push_cell(list_loc_as_cell!(2 + start));
             section.push_cell(heap_loc_as_cell!(2 + start));
             section.push_cell(empty_list_as_cell!());
@@ -527,14 +555,14 @@ mod test {
             pstr_loc_as_cell!(0)
         );
 
-        assert_eq!(wam.machine_st.heap[2 + start], char_as_cell!('a'));
+        assert_eq!(wam.machine_st.heap[2 + start], codepoint_as_cell!('a'));
         assert!(!wam.machine_st.fail);
 
         // #2293, test3.
 
         wam.machine_st.heap.clear();
 
-        wam.machine_st.heap.allocate_cstr("a b").unwrap();
+        wam.machine_st.heap.allocate_cstr(b"a b").unwrap();
         let start = wam.machine_st.heap.cell_len();
 
         let mut writer = wam.machine_st.heap.reserve(16).unwrap();
@@ -542,7 +570,7 @@ mod test {
         writer.write_with(|section| {
             section.push_cell(heap_loc_as_cell!(start));
             section.push_cell(list_loc_as_cell!(2 + start));
-            section.push_cell(char_as_cell!(' '));
+            section.push_cell(codepoint_as_cell!(' '));
             section.push_cell(list_loc_as_cell!(4 + start));
             section.push_cell(heap_loc_as_cell!(4 + start));
             section.push_cell(empty_list_as_cell!());
@@ -554,25 +582,25 @@ mod test {
             pstr_loc_as_cell!(0)
         );
 
-        assert_eq!(wam.machine_st.heap[start], char_as_cell!('a'));
-        assert_eq!(wam.machine_st.heap[4 + start], char_as_cell!('b'));
+        assert_eq!(wam.machine_st.heap[start], codepoint_as_cell!('a'));
+        assert_eq!(wam.machine_st.heap[4 + start], codepoint_as_cell!('b'));
         assert!(!wam.machine_st.fail);
 
         // #2293, test4.
 
         wam.machine_st.heap.clear();
 
-        wam.machine_st.heap.allocate_cstr(" a ").unwrap();
+        wam.machine_st.heap.allocate_cstr(b" a ").unwrap();
         let start = wam.machine_st.heap.cell_len();
 
         let mut writer = wam.machine_st.heap.reserve(16).unwrap();
 
         writer.write_with(|section| {
-            section.push_cell(char_as_cell!(' '));
+            section.push_cell(codepoint_as_cell!(' '));
             section.push_cell(list_loc_as_cell!(2 + start));
             section.push_cell(heap_loc_as_cell!(2 + start));
             section.push_cell(list_loc_as_cell!(4 + start));
-            section.push_cell(char_as_cell!(' '));
+            section.push_cell(codepoint_as_cell!(' '));
             section.push_cell(empty_list_as_cell!());
         });
 
@@ -582,24 +610,24 @@ mod test {
             pstr_loc_as_cell!(0)
         );
 
-        assert_eq!(wam.machine_st.heap[2 + start], char_as_cell!('a'));
+        assert_eq!(wam.machine_st.heap[2 + start], codepoint_as_cell!('a'));
         assert!(!wam.machine_st.fail);
 
         // #2293, test5.
 
         wam.machine_st.heap.clear();
 
-        wam.machine_st.heap.allocate_cstr(" a bc").unwrap();
+        wam.machine_st.heap.allocate_cstr(b" a bc").unwrap();
         let start = wam.machine_st.heap.cell_len();
 
         let mut writer = wam.machine_st.heap.reserve(16).unwrap();
 
         writer.write_with(|section| {
-            section.push_cell(char_as_cell!(' '));
+            section.push_cell(codepoint_as_cell!(' '));
             section.push_cell(list_loc_as_cell!(2 + start));
             section.push_cell(heap_loc_as_cell!(2 + start));
             section.push_cell(list_loc_as_cell!(4 + start));
-            section.push_cell(char_as_cell!(' '));
+            section.push_cell(codepoint_as_cell!(' '));
             section.push_cell(heap_loc_as_cell!(5 + start));
         });
 
@@ -609,7 +637,7 @@ mod test {
             pstr_loc_as_cell!(0)
         );
 
-        assert_eq!(wam.machine_st.heap[2 + start], char_as_cell!('a'));
+        assert_eq!(wam.machine_st.heap[2 + start], codepoint_as_cell!('a'));
         assert_eq!(
             wam.machine_st.heap[5 + start],
             pstr_loc_as_cell!(heap_index!(0) + 3)
@@ -620,7 +648,7 @@ mod test {
 
         wam.machine_st.heap.clear();
 
-        wam.machine_st.heap.allocate_cstr("abc").unwrap();
+        wam.machine_st.heap.allocate_cstr(b"abc").unwrap();
         let start = wam.machine_st.heap.cell_len();
 
         let mut writer = wam.machine_st.heap.reserve(16).unwrap();
@@ -628,7 +656,7 @@ mod test {
         writer.write_with(|section| {
             section.push_cell(heap_loc_as_cell!(start));
             section.push_cell(list_loc_as_cell!(2 + start));
-            section.push_cell(char_as_cell!('b'));
+            section.push_cell(codepoint_as_cell!('b'));
             section.push_cell(list_loc_as_cell!(4 + start));
             section.push_cell(heap_loc_as_cell!(4 + start));
             section.push_cell(empty_list_as_cell!());
@@ -640,28 +668,28 @@ mod test {
             pstr_loc_as_cell!(0)
         );
 
-        assert_eq!(wam.machine_st.heap[start], char_as_cell!('a'));
-        assert_eq!(wam.machine_st.heap[4 + start], char_as_cell!('c'));
+        assert_eq!(wam.machine_st.heap[start], codepoint_as_cell!('a'));
+        assert_eq!(wam.machine_st.heap[4 + start], codepoint_as_cell!('c'));
         assert!(!wam.machine_st.fail);
 
         // #2293, test7.
 
         wam.machine_st.heap.clear();
-        wam.machine_st.heap.allocate_cstr("abcde").unwrap();
+        wam.machine_st.heap.allocate_cstr(b"abcde").unwrap();
 
         let start = wam.machine_st.heap.cell_len();
         let mut writer = wam.machine_st.heap.reserve(16).unwrap();
 
         writer.write_with(|section| {
-            section.push_cell(char_as_cell!('a'));
+            section.push_cell(codepoint_as_cell!('a'));
             section.push_cell(list_loc_as_cell!(2 + start));
             section.push_cell(heap_loc_as_cell!(2 + start));
             section.push_cell(list_loc_as_cell!(4 + start));
-            section.push_cell(char_as_cell!('c'));
+            section.push_cell(codepoint_as_cell!('c'));
             section.push_cell(list_loc_as_cell!(6 + start));
             section.push_cell(heap_loc_as_cell!(6 + start));
             section.push_cell(list_loc_as_cell!(8 + start));
-            section.push_cell(char_as_cell!('e'));
+            section.push_cell(codepoint_as_cell!('e'));
             section.push_cell(empty_list_as_cell!());
         });
 
@@ -671,8 +699,8 @@ mod test {
             pstr_loc_as_cell!(0)
         );
 
-        assert_eq!(wam.machine_st.heap[2 + start], char_as_cell!('b'));
-        assert_eq!(wam.machine_st.heap[6 + start], char_as_cell!('d'));
+        assert_eq!(wam.machine_st.heap[2 + start], codepoint_as_cell!('b'));
+        assert_eq!(wam.machine_st.heap[6 + start], codepoint_as_cell!('d'));
         assert!(!wam.machine_st.fail);
     }
 }

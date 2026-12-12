@@ -2,13 +2,13 @@
 //! heap.
 
 use crate::atom_table::*;
-use crate::instructions::IndexingCodePtr;
+use crate::instructions::{IndexingCodePtr, IndexingCodePtrTag};
 use crate::machine::heap::Heap;
 use crate::parser::ast::Fixnum;
 use crate::types::*;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum FunctorElement {
+pub enum FunctorElement {
     AbsoluteCell(HeapCellValue),
     Cell(HeapCellValue),
     InnerFunctor(u64, Vec<FunctorElement>),
@@ -30,7 +30,7 @@ macro_rules! count {
  * in round parentheses for rustc to parse them. See the tests module
  * below for examples, especially those involving atom!
  * subexpressions.
-*/
+ */
 
 macro_rules! functor {
     ($name:expr) => ({
@@ -72,6 +72,47 @@ macro_rules! build_functor {
                        [$($res, )* FunctorElement::Cell(referent)],
                        1 + cell_size + $res_len,
                        [$($subfunctor, )* FunctorElement::InnerFunctor(cell_size, inner_functor)])
+     });
+    ([term_indexing_code_ptr($e:expr) $(, $dt:ident($($value:tt),*))*],
+     [$($res:expr),*],
+     $res_len:expr,
+     [$($subfunctor:expr),*]) => ({
+        let inner_functor = $e.to_functor();
+        let cell_size = cell_index!(Heap::compute_functor_byte_size(&inner_functor)) as u64;
+
+        let referent = if cell_size == 1 {
+            heap_loc_as_cell!(1u64 + count!($($dt)*) + $res_len)
+        } else {
+            str_loc_as_cell!(1u64 + count!($($dt)*) + $res_len)
+        };
+
+        build_functor!([$($dt($($value),*)),*],
+                       [$($res, )* FunctorElement::Cell(referent)],
+                       1 + cell_size + $res_len,
+                       [$($subfunctor, )* FunctorElement::InnerFunctor(cell_size, inner_functor)])
+     });
+    ([indexing_code_ptr_opt($e:expr) $(, $dt:ident($($value:tt),*))*],
+     [$($res:expr),*],
+     $res_len:expr,
+     [$($subfunctor:expr),*]) => ({
+        let (inner_functor, cell_size) = if let Some(item) = $e.clone() {
+            indexing_code_ptr(item)
+        } else {
+            let functor = functor!(atom!("fail"));
+            let cell_size = functor.len() as u64;
+
+            (functor, cell_size)
+        };
+        let referent = if cell_size == 1 {
+            heap_loc_as_cell!(1u64 + count!($($dt)*) + $res_len)
+        } else {
+            str_loc_as_cell!(1u64 + count!($($dt)*) + $res_len)
+        };
+
+        build_functor!([$($dt($($value),*)),*],
+                       [$($res, )* FunctorElement::Cell(referent)],
+                       1 + cell_size + $res_len,
+                       [$($subfunctor, )* FunctorElement::InnerFunctor(cell_size, inner_functor)])
     });
     ([fixnum($e:expr) $(, $dt:ident($($value:tt),*))*],
      [$($res:expr),*],
@@ -92,6 +133,24 @@ macro_rules! build_functor {
                         [$($subfunctor),*])
     });
     ([literal($e:expr) $(, $dt:ident($($value:tt),*))*],
+     [$($res:expr),*],
+     $res_len:expr,
+     [$($subfunctor:expr),*]) => ({
+         build_functor!([$($dt($($value),*)),*],
+                        [$($res, )* FunctorElement::AbsoluteCell(HeapCellValue::from($e))],
+                        1 + $res_len,
+                        [$($subfunctor),*])
+    });
+    ([stream($e:expr) $(, $dt:ident($($value:tt),*))*],
+     [$($res:expr),*],
+     $res_len:expr,
+     [$($subfunctor:expr),*]) => ({
+         build_functor!([$($dt($($value),*)),*],
+                        [$($res, )* FunctorElement::AbsoluteCell(HeapCellValue::from($e))],
+                        1 + $res_len,
+                        [$($subfunctor),*])
+    });
+    ([process($e:expr) $(, $dt:ident($($value:tt),*))*],
      [$($res:expr),*],
      $res_len:expr,
      [$($subfunctor:expr),*]) => ({
@@ -133,7 +192,7 @@ macro_rules! build_functor {
     ([string($s:expr) $(, $dt:ident($($value:tt),*))*], [$($res:expr),*], $res_len:expr, [$($subfunctor:expr),*]) => ({
         #[allow(unused_parens)]
         let string = $s;
-        let pstr_len = cell_index!(Heap::compute_pstr_size(&string)) as u64;
+        let pstr_len = cell_index!(Heap::compute_pstr_size(string.as_bytes())) as u64;
         let result_len = 1 + count!($($dt)*) + $res_len;
 
         build_functor!([$($dt($($value),*)),*],
@@ -180,13 +239,11 @@ macro_rules! build_functor {
 }
 
 pub(crate) fn indexing_code_ptr(code_ptr: IndexingCodePtr) -> (Vec<FunctorElement>, u64) {
-    match code_ptr {
-        IndexingCodePtr::DynamicExternal(o) => {
-            (functor!(atom!("dynamic_external"), [fixnum(o)]), 2)
-        }
-        IndexingCodePtr::External(o) => (functor!(atom!("external"), [fixnum(o)]), 2),
-        IndexingCodePtr::Internal(o) => (functor!(atom!("internal"), [fixnum(o)]), 2),
-        IndexingCodePtr::Fail => (vec![FunctorElement::Cell(atom_as_cell!(atom!("fail")))], 1),
+    let o = code_ptr.offset();
+
+    match code_ptr.tag() {
+        IndexingCodePtrTag::External => (functor!(atom!("external"), [fixnum(o)]), 2),
+        IndexingCodePtrTag::Internal => (functor!(atom!("internal"), [fixnum(o)]), 2),
     }
 }
 
@@ -230,29 +287,29 @@ pub(crate) fn variadic_functor(
 #[allow(unused_parens)]
 mod tests {
     use super::*;
+    use FunctorElement::*;
     use indexmap::indexmap;
     use std::string::String;
-    use FunctorElement::*;
 
     #[test]
     fn basic_terms() {
         let functor = functor!(
             atom!("first"),
-            [atom_as_cell((atom!("a"))), char_as_cell('c')]
+            [atom_as_cell((atom!("a"))), codepoint_as_cell('c')]
         );
 
         assert_eq!(functor.len(), 3);
 
         assert_eq!(functor[0], Cell(atom_as_cell!(atom!("first"), 2)));
         assert_eq!(functor[1], Cell(atom_as_cell!(atom!("a"))));
-        assert_eq!(functor[2], Cell(char_as_cell!('c')));
+        assert_eq!(functor[2], Cell(codepoint_as_cell!('c')));
 
         let functor = functor!(
             atom!("second"),
             [
                 atom_as_cell((atom!("a"))),
                 functor((atom!("b")), [fixnum(1), fixnum(2)]),
-                char_as_cell('c')
+                codepoint_as_cell('c')
             ]
         );
 
@@ -261,7 +318,7 @@ mod tests {
         assert_eq!(functor[0], Cell(atom_as_cell!(atom!("second"), 3)));
         assert_eq!(functor[1], Cell(atom_as_cell!(atom!("a"))));
         assert_eq!(functor[2], Cell(str_loc_as_cell!(4)));
-        assert_eq!(functor[3], Cell(char_as_cell!('c')));
+        assert_eq!(functor[3], Cell(codepoint_as_cell!('c')));
         assert_eq!(
             functor[4],
             InnerFunctor(3, functor!(atom!("b"), [fixnum(1), fixnum(2)]))
@@ -273,7 +330,7 @@ mod tests {
                 atom_as_cell((atom!("a"))),
                 functor((atom!("b")), [fixnum(1), fixnum(2)]),
                 functor((atom!("c")), [fixnum(1), fixnum(2)]),
-                char_as_cell('c')
+                codepoint_as_cell('c')
             ]
         );
 
@@ -283,7 +340,7 @@ mod tests {
         assert_eq!(functor[1], Cell(atom_as_cell!(atom!("a"))));
         assert_eq!(functor[2], Cell(str_loc_as_cell!(5)));
         assert_eq!(functor[3], Cell(str_loc_as_cell!(8)));
-        assert_eq!(functor[4], Cell(char_as_cell!('c')));
+        assert_eq!(functor[4], Cell(codepoint_as_cell!('c')));
         assert_eq!(
             functor[5],
             InnerFunctor(3, functor!(atom!("b"), [fixnum(1), fixnum(2)]))
@@ -300,7 +357,7 @@ mod tests {
                 functor((atom!("b")), [fixnum(1), fixnum(2)]),
                 functor((atom!("c")), [fixnum(1)]),
                 functor((atom!("d")), [fixnum(453), fixnum(2)]),
-                char_as_cell('c')
+                codepoint_as_cell('c')
             ]
         );
 
@@ -311,7 +368,7 @@ mod tests {
         assert_eq!(functor[2], Cell(str_loc_as_cell!(6)));
         assert_eq!(functor[3], Cell(str_loc_as_cell!(9)));
         assert_eq!(functor[4], Cell(str_loc_as_cell!(11)));
-        assert_eq!(functor[5], Cell(char_as_cell!('c')));
+        assert_eq!(functor[5], Cell(codepoint_as_cell!('c')));
         assert_eq!(
             functor[6],
             InnerFunctor(3, functor!(atom!("b"), [fixnum(1), fixnum(2)]))
@@ -330,7 +387,7 @@ mod tests {
     fn basic_terms_in_heap() {
         let functor = functor!(
             atom!("first"),
-            [atom_as_cell((atom!("a"))), char_as_cell('b')]
+            [atom_as_cell((atom!("a"))), codepoint_as_cell('b')]
         );
 
         assert_eq!(functor.len(), 3);
@@ -343,7 +400,7 @@ mod tests {
 
         assert_eq!(heap[0], atom_as_cell!(atom!("first"), 2));
         assert_eq!(heap[1], atom_as_cell!(atom!("a")));
-        assert_eq!(heap[2], char_as_cell!('b'));
+        assert_eq!(heap[2], codepoint_as_cell!('b'));
 
         heap.truncate(2);
 
@@ -353,7 +410,7 @@ mod tests {
                 atom_as_cell((atom!("a"))),
                 functor((atom!("b")), [fixnum(1), fixnum(2)]),
                 functor((atom!("c")), [fixnum(1), fixnum(2)]),
-                char_as_cell('b')
+                codepoint_as_cell('b')
             ]
         );
 
@@ -368,7 +425,7 @@ mod tests {
         assert_eq!(heap[3], atom_as_cell!(atom!("a")));
         assert_eq!(heap[4], str_loc_as_cell!(7));
         assert_eq!(heap[5], str_loc_as_cell!(10));
-        assert_eq!(heap[6], char_as_cell!('b'));
+        assert_eq!(heap[6], codepoint_as_cell!('b'));
         assert_eq!(heap[7], atom_as_cell!(atom!("b"), 2));
         assert_eq!(heap[8], fixnum_as_cell!(Fixnum::build_with(1)));
         assert_eq!(heap[9], fixnum_as_cell!(Fixnum::build_with(2)));
@@ -389,12 +446,12 @@ mod tests {
                         fixnum(1),
                         functor(
                             (atom!("b")),
-                            [atom_as_cell((atom!("c"))), char_as_cell('c')]
+                            [atom_as_cell((atom!("c"))), codepoint_as_cell('c')]
                         )
                     ]
                 ),
                 functor((atom!("e")), [fixnum(453), fixnum(2)]),
-                char_as_cell('b')
+                codepoint_as_cell('b')
             ]
         );
 
@@ -404,7 +461,7 @@ mod tests {
         assert_eq!(functor[1], Cell(atom_as_cell!(atom!("a"))));
         assert_eq!(functor[2], Cell(str_loc_as_cell!(5)));
         assert_eq!(functor[3], Cell(str_loc_as_cell!(11)));
-        assert_eq!(functor[4], Cell(char_as_cell!('b')));
+        assert_eq!(functor[4], Cell(codepoint_as_cell!('b')));
         assert_eq!(
             functor[5],
             InnerFunctor(
@@ -415,7 +472,10 @@ mod tests {
                     Cell(str_loc_as_cell!(3)),
                     InnerFunctor(
                         3,
-                        functor!(atom!("b"), [atom_as_cell((atom!("c"))), char_as_cell('c')])
+                        functor!(
+                            atom!("b"),
+                            [atom_as_cell((atom!("c"))), codepoint_as_cell('c')]
+                        )
                     )
                 ]
             )
@@ -438,12 +498,12 @@ mod tests {
                         fixnum(1),
                         functor(
                             (atom!("third")),
-                            [atom_as_cell((atom!("b"))), char_as_cell('c')]
+                            [atom_as_cell((atom!("b"))), codepoint_as_cell('c')]
                         )
                     ]
                 ),
                 functor((atom!("fourth")), [fixnum(453), fixnum(2)]),
-                char_as_cell('b')
+                codepoint_as_cell('b')
             ]
         );
 
@@ -459,13 +519,13 @@ mod tests {
         assert_eq!(heap[1], atom_as_cell!(atom!("a")));
         assert_eq!(heap[2], str_loc_as_cell!(5));
         assert_eq!(heap[3], str_loc_as_cell!(11));
-        assert_eq!(heap[4], char_as_cell!('b'));
+        assert_eq!(heap[4], codepoint_as_cell!('b'));
         assert_eq!(heap[5], atom_as_cell!(atom!("second"), 2));
         assert_eq!(heap[6], fixnum_as_cell!(Fixnum::build_with(1)));
         assert_eq!(heap[7], str_loc_as_cell!(8));
         assert_eq!(heap[8], atom_as_cell!(atom!("third"), 2));
         assert_eq!(heap[9], atom_as_cell!(atom!("b")));
-        assert_eq!(heap[10], char_as_cell!('c'));
+        assert_eq!(heap[10], codepoint_as_cell!('c'));
         assert_eq!(heap[11], atom_as_cell!(atom!("fourth"), 2));
         assert_eq!(heap[12], fixnum_as_cell!(Fixnum::build_with(453)));
         assert_eq!(heap[13], fixnum_as_cell!(Fixnum::build_with(2)));
@@ -511,7 +571,7 @@ mod tests {
             "a stuttered"
         );
         assert_eq!(heap[4], list_loc_as_cell!(5));
-        assert_eq!(heap[5], char_as_cell!('\u{0}'));
+        assert_eq!(heap[5], codepoint_as_cell!('\u{0}'));
         assert_eq!(heap[6], pstr_loc_as_cell!(heap_index!(7)));
         assert_eq!(
             heap.slice_to_str(heap_index!(7), " string".len()),
@@ -565,7 +625,7 @@ mod tests {
 
     #[test]
     fn functors_with_indexing_code_ptr() {
-        let code_ptr = IndexingCodePtr::Internal(0);
+        let code_ptr = IndexingCodePtr::internal(0);
         let functor = functor!(
             atom!("first"),
             [
@@ -691,8 +751,8 @@ mod tests {
         assert_eq!(heap[20], empty_list_as_cell!());
 
         let constants = indexmap![
-            atom_as_cell!(atom!("a")) => IndexingCodePtr::External(2),
-            atom_as_cell!(atom!("d")) => IndexingCodePtr::External(7),
+            atom_as_cell!(atom!("a")) => IndexingCodePtr::external(2),
+            atom_as_cell!(atom!("d")) => IndexingCodePtr::external(7),
         ];
 
         let functor = variadic_functor(

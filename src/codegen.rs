@@ -6,10 +6,10 @@ use crate::forms::*;
 use crate::indexing::*;
 use crate::instructions::*;
 use crate::iterators::*;
+use crate::machine::machine_indices::IndexingSpecs;
+use crate::offset_table::F64Table;
 use crate::parser::ast::*;
 use crate::targets::*;
-use crate::types::*;
-use crate::variable_records::*;
 
 use crate::machine::disjuncts::*;
 use crate::machine::machine_errors::*;
@@ -19,6 +19,7 @@ use indexmap::IndexSet;
 
 use std::cell::Cell;
 use std::collections::VecDeque;
+use std::num::NonZero;
 
 #[derive(Debug)]
 pub struct BranchCodeStack {
@@ -145,7 +146,7 @@ impl BranchCodeStack {
                     settings.trust_me()
                 });
 
-                combined_code.extend(code.into_iter());
+                combined_code.extend(code);
             }
         }
 
@@ -172,11 +173,7 @@ impl CodeGenSettings {
             Instruction::DynamicInternalElse(
                 global_clock_time,
                 Death::Infinity,
-                if offset == 0 {
-                    NextOrFail::Next(0)
-                } else {
-                    NextOrFail::Next(offset)
-                },
+                NextOrFail::Next(offset),
             )
         } else {
             Instruction::TryMeElse(offset)
@@ -185,15 +182,7 @@ impl CodeGenSettings {
 
     pub(crate) fn try_me_else(&self, offset: usize) -> Instruction {
         if let Some(global_clock_tick) = self.global_clock_tick {
-            Instruction::DynamicElse(
-                global_clock_tick,
-                Death::Infinity,
-                if offset == 0 {
-                    NextOrFail::Next(0)
-                } else {
-                    NextOrFail::Next(offset)
-                },
-            )
+            Instruction::DynamicElse(global_clock_tick, Death::Infinity, NextOrFail::Next(offset))
         } else {
             Instruction::TryMeElse(offset)
         }
@@ -204,12 +193,10 @@ impl CodeGenSettings {
             Instruction::DynamicInternalElse(
                 global_clock_tick,
                 Death::Infinity,
-                if offset == 0 {
-                    NextOrFail::Next(0)
-                } else {
-                    NextOrFail::Next(offset)
-                },
+                NextOrFail::Next(offset),
             )
+        } else if self.non_counted_bt {
+            Instruction::DefaultRetryMeElse(offset)
         } else {
             Instruction::RetryMeElse(offset)
         }
@@ -217,15 +204,7 @@ impl CodeGenSettings {
 
     pub(crate) fn retry_me_else(&self, offset: usize) -> Instruction {
         if let Some(global_clock_tick) = self.global_clock_tick {
-            Instruction::DynamicElse(
-                global_clock_tick,
-                Death::Infinity,
-                if offset == 0 {
-                    NextOrFail::Next(0)
-                } else {
-                    NextOrFail::Next(offset)
-                },
-            )
+            Instruction::DynamicElse(global_clock_tick, Death::Infinity, NextOrFail::Next(offset))
         } else if self.non_counted_bt {
             Instruction::DefaultRetryMeElse(offset)
         } else {
@@ -269,51 +248,55 @@ impl CodeGenSettings {
 }
 
 #[derive(Debug)]
-pub(crate) struct CodeGenerator {
+pub(crate) struct CodeGenerator<'a> {
+    f64_tbl: &'a F64Table,
+    indexing_specs: IndexingSpecs,
     marker: DebrayAllocator,
+    predicate_info: PredicateInfo,
     settings: CodeGenSettings,
     pub(crate) skeleton: PredicateSkeleton,
 }
 
 impl DebrayAllocator {
-    fn mark_var_in_non_callable(
+    pub(crate) fn deep_var_instr<'b, Target: crate::targets::CompilationTarget<'b>>(
         &mut self,
+        cell: &'b Cell<VarReg>,
         var_num: usize,
         term_loc: GenContext,
-        vr: &Cell<VarReg>,
-        code: &mut CodeDeque,
-    ) -> RegType {
-        self.mark_var::<QueryInstruction>(var_num, Level::Shallow, vr, term_loc, code);
-        vr.get().norm()
+        target: &mut CodeDeque,
+    ) {
+        if self.var_data.records[var_num].num_occurrences > 1 {
+            self.mark_var::<Target>(var_num, Level::Deep, cell, term_loc, target);
+        } else {
+            add_or_increment_void_instr::<Target>(target);
+        }
     }
 
-    pub(crate) fn mark_non_callable(
+    pub(crate) fn add_call(
         &mut self,
-        var_num: usize,
-        arg: usize,
-        term_loc: GenContext,
-        vr: &Cell<VarReg>,
         code: &mut CodeDeque,
-    ) -> RegType {
-        match self.get_binding(var_num) {
-            RegType::Temp(t) if t != 0 => RegType::Temp(t),
-            RegType::Perm(p) if p != 0 => {
-                if let GenContext::Last(_) = term_loc {
-                    self.mark_var_in_non_callable(var_num, term_loc, vr, code);
-                    temp_v!(arg)
-                } else {
-                    if let VarAlloc::Perm(_, PermVarAllocation::Pending) =
-                        &self.var_data.records[var_num].allocation
-                    {
-                        self.mark_var_in_non_callable(var_num, term_loc, vr, code);
-                    } else {
-                        self.increment_running_count(var_num);
-                    }
+        call_instr: Instruction,
+        call_policy: CallPolicy,
+    ) {
+        if self.in_tail_position && self.var_data.allocates {
+            code.push_back(instr!("deallocate"));
+        }
 
-                    RegType::Perm(p)
+        match call_policy {
+            CallPolicy::Default => {
+                if self.in_tail_position {
+                    code.push_back(call_instr.into_execute().into_default());
+                } else {
+                    code.push_back(call_instr.into_default())
                 }
             }
-            _ => self.mark_var_in_non_callable(var_num, term_loc, vr, code),
+            CallPolicy::Counted => {
+                if self.in_tail_position {
+                    code.push_back(call_instr.into_execute());
+                } else {
+                    code.push_back(call_instr)
+                }
+            }
         }
     }
 }
@@ -323,7 +306,7 @@ trait AddToFreeList<'a, Target: CompilationTarget<'a>> {
     fn add_subterm_to_free_list(&mut self, term: &Term);
 }
 
-impl<'a> AddToFreeList<'a, FactInstruction> for CodeGenerator {
+impl AddToFreeList<'_, FactInstruction> for CodeGenerator<'_> {
     fn add_term_to_free_list(&mut self, r: RegType) {
         self.marker.add_reg_to_free_list(r);
     }
@@ -331,11 +314,11 @@ impl<'a> AddToFreeList<'a, FactInstruction> for CodeGenerator {
     fn add_subterm_to_free_list(&mut self, _term: &Term) {}
 }
 
-impl<'a> AddToFreeList<'a, QueryInstruction> for CodeGenerator {
-    #[inline(always)]
+impl AddToFreeList<'_, QueryInstruction> for CodeGenerator<'_> {
+    #[inline]
     fn add_term_to_free_list(&mut self, _r: RegType) {}
 
-    #[inline(always)]
+    #[inline]
     fn add_subterm_to_free_list(&mut self, term: &Term) {
         if let Some(cell) = structure_cell(term) {
             self.marker.add_reg_to_free_list(cell.get());
@@ -345,75 +328,74 @@ impl<'a> AddToFreeList<'a, QueryInstruction> for CodeGenerator {
 
 fn structure_cell(term: &Term) -> Option<&Cell<RegType>> {
     match term {
-        &Term::Cons(ref cell, ..)
-        | &Term::Clause(ref cell, ..)
-        | Term::PartialString(ref cell, ..)
-        | Term::CompleteString(ref cell, ..) => Some(cell),
+        Term::ConsCell(cell, ..)
+        | Term::Clause(cell, ..)
+        | Term::PartialString(cell, ..)
+        | Term::CompleteString(cell, ..) => Some(cell),
         _ => None,
     }
 }
 
-impl CodeGenerator {
-    pub(crate) fn new(settings: CodeGenSettings) -> Self {
+fn add_or_increment_void_instr<'b, Target>(target: &mut CodeDeque)
+where
+    Target: crate::targets::CompilationTarget<'b>,
+{
+    if let Some(instr) = target.back_mut()
+        && Target::is_void_instr(instr)
+    {
+        Target::incr_void_instr(instr);
+        return;
+    }
+
+    target.push_back(Target::to_void(1));
+}
+
+impl<'a> CodeGenerator<'a> {
+    pub(crate) fn new(
+        f64_tbl: &'a F64Table,
+        indexing_specs: IndexingSpecs,
+        predicate_info: PredicateInfo,
+        settings: CodeGenSettings,
+    ) -> Self {
         CodeGenerator {
+            f64_tbl,
+            indexing_specs,
             marker: DebrayAllocator::new(),
+            predicate_info,
             settings,
             skeleton: PredicateSkeleton::new(),
         }
     }
 
-    fn add_or_increment_void_instr<'a, Target>(target: &mut CodeDeque)
-    where
-        Target: crate::targets::CompilationTarget<'a>,
-    {
-        if let Some(ref mut instr) = target.back_mut() {
-            if Target::is_void_instr(instr) {
-                Target::incr_void_instr(instr);
-                return;
-            }
-        }
-
-        target.push_back(Target::to_void(1));
-    }
-
-    fn deep_var_instr<'a, Target: crate::targets::CompilationTarget<'a>>(
+    fn subterm_to_instr<'b, Target: crate::targets::CompilationTarget<'b>>(
         &mut self,
-        cell: &'a Cell<VarReg>,
-        var_num: usize,
-        term_loc: GenContext,
-        target: &mut CodeDeque,
-    ) {
-        if self.marker.var_data.records[var_num].num_occurrences > 1 {
-            self.marker
-                .mark_var::<Target>(var_num, Level::Deep, cell, term_loc, target);
-        } else {
-            Self::add_or_increment_void_instr::<Target>(target);
-        }
-    }
-
-    fn subterm_to_instr<'a, Target: crate::targets::CompilationTarget<'a>>(
-        &mut self,
-        subterm: &'a Term,
+        subterm: &'b Term,
         term_loc: GenContext,
         target: &mut CodeDeque,
     ) {
         match subterm {
             &Term::AnonVar => {
-                Self::add_or_increment_void_instr::<Target>(target);
+                add_or_increment_void_instr::<Target>(target);
             }
-            &Term::Cons(ref cell, ..)
-            | &Term::Clause(ref cell, ..)
-            | Term::PartialString(ref cell, ..)
-            | Term::CompleteString(ref cell, ..) => {
+            Term::ConsCell(cell, ..)
+            | Term::Clause(cell, ..)
+            | Term::PartialString(cell, ..)
+            | Term::CompleteString(cell, ..) => {
                 self.marker
                     .mark_non_var::<Target>(Level::Deep, term_loc, cell, target);
                 target.push_back(Target::clause_arg_to_instr(cell.get()));
             }
-            Term::Literal(_, ref constant) => {
-                target.push_back(Target::constant_subterm(*constant));
+            Term::Literal(_, constant) => {
+                target.push_back(Target::value_subterm(*constant));
             }
-            Term::Var(ref cell, ref var_ptr) => {
-                self.deep_var_instr::<Target>(
+            Term::Stream(_, stream) => {
+                target.push_back(Target::value_subterm(*stream));
+            }
+            Term::Process(_, child) => {
+                target.push_back(Target::value_subterm(*child));
+            }
+            Term::Var(cell, var_ptr) => {
+                self.marker.deep_var_instr::<Target>(
                     cell,
                     var_ptr.to_var_num().unwrap(),
                     term_loc,
@@ -423,11 +405,11 @@ impl CodeGenerator {
         };
     }
 
-    fn compile_target<'a, Target, Iter>(&mut self, iter: Iter, context: GenContext) -> CodeDeque
+    fn compile_target<'b, Target, Iter>(&mut self, iter: Iter, context: GenContext) -> CodeDeque
     where
-        Target: crate::targets::CompilationTarget<'a>,
-        Iter: Iterator<Item = TermRef<'a>>,
-        CodeGenerator: AddToFreeList<'a, Target>,
+        Target: crate::targets::CompilationTarget<'b>,
+        Iter: Iterator<Item = TermRef<'b>>,
+        Self: AddToFreeList<'b, Target>,
     {
         let mut target = CodeDeque::new();
 
@@ -456,7 +438,7 @@ impl CodeGenerator {
                         .mark_non_var::<Target>(lvl, context, cell, &mut target);
                     target.push_back(Target::to_structure(lvl, name, terms_range.end, cell.get()));
 
-                    <CodeGenerator as AddToFreeList<'a, Target>>::add_term_to_free_list(
+                    <CodeGenerator as AddToFreeList<Target>>::add_term_to_free_list(
                         self,
                         cell.get(),
                     );
@@ -466,7 +448,7 @@ impl CodeGenerator {
                     }
 
                     for subterm in &terms[terms_range] {
-                        <CodeGenerator as AddToFreeList<'a, Target>>::add_subterm_to_free_list(
+                        <CodeGenerator as AddToFreeList<Target>>::add_subterm_to_free_list(
                             self, subterm,
                         );
                     }
@@ -476,7 +458,7 @@ impl CodeGenerator {
                         .mark_non_var::<Target>(lvl, context, cell, &mut target);
                     target.push_back(Target::to_list(lvl, cell.get()));
 
-                    <CodeGenerator as AddToFreeList<'a, Target>>::add_term_to_free_list(
+                    <CodeGenerator as AddToFreeList<Target>>::add_term_to_free_list(
                         self,
                         cell.get(),
                     );
@@ -484,17 +466,23 @@ impl CodeGenerator {
                     self.subterm_to_instr::<Target>(head, context, &mut target);
                     self.subterm_to_instr::<Target>(tail, context, &mut target);
 
-                    <CodeGenerator as AddToFreeList<'a, Target>>::add_subterm_to_free_list(
-                        self, head,
-                    );
-                    <CodeGenerator as AddToFreeList<'a, Target>>::add_subterm_to_free_list(
-                        self, tail,
-                    );
+                    <CodeGenerator as AddToFreeList<Target>>::add_subterm_to_free_list(self, head);
+                    <CodeGenerator as AddToFreeList<Target>>::add_subterm_to_free_list(self, tail);
+                }
+                TermRef::Stream(lvl @ Level::Shallow, cell, stream) => {
+                    self.marker
+                        .mark_non_var::<Target>(lvl, context, cell, &mut target);
+                    target.push_back(Target::to_value(lvl, stream, cell.get()));
+                }
+                TermRef::Process(lvl @ Level::Shallow, cell, process) => {
+                    self.marker
+                        .mark_non_var::<Target>(lvl, context, cell, &mut target);
+                    target.push_back(Target::to_value(lvl, process, cell.get()));
                 }
                 TermRef::Literal(lvl @ Level::Shallow, cell, constant) => {
                     self.marker
                         .mark_non_var::<Target>(lvl, context, cell, &mut target);
-                    target.push_back(Target::to_constant(lvl, *constant, cell.get()));
+                    target.push_back(Target::to_value(lvl, *constant, cell.get()));
                 }
                 TermRef::PartialString(lvl, cell, string, tail) => {
                     self.marker
@@ -508,7 +496,7 @@ impl CodeGenerator {
                         .mark_non_var::<Target>(lvl, context, cell, &mut target);
 
                     target.push_back(Target::to_pstr(lvl, string.clone(), cell.get()));
-                    target.push_back(Target::constant_subterm(Literal::Atom(atom!("[]"))));
+                    target.push_back(Target::value_subterm(Literal::Atom(atom!("[]"))));
                 }
                 TermRef::Var(lvl @ Level::Shallow, cell, var) => {
                     self.marker.mark_var::<Target>(
@@ -526,29 +514,6 @@ impl CodeGenerator {
         target
     }
 
-    fn add_call(&mut self, code: &mut CodeDeque, call_instr: Instruction, call_policy: CallPolicy) {
-        if self.marker.in_tail_position && self.marker.var_data.allocates {
-            code.push_back(instr!("deallocate"));
-        }
-
-        match call_policy {
-            CallPolicy::Default => {
-                if self.marker.in_tail_position {
-                    code.push_back(call_instr.into_execute().into_default());
-                } else {
-                    code.push_back(call_instr.into_default())
-                }
-            }
-            CallPolicy::Counted => {
-                if self.marker.in_tail_position {
-                    code.push_back(call_instr.into_execute());
-                } else {
-                    code.push_back(call_instr)
-                }
-            }
-        }
-    }
-
     fn compile_inlined(
         &mut self,
         ct: &InlinedClauseType,
@@ -557,27 +522,36 @@ impl CodeGenerator {
         code: &mut CodeDeque,
     ) -> Result<(), CompilationError> {
         let call_instr = match ct {
-            &InlinedClauseType::CompareNumber(mut cmp) => {
+            &InlinedClauseType::CompareNumber(cmp) => {
                 self.marker.reset_arg(2);
+                let evaluator = ArithmeticEvaluator::new(&mut self.marker);
 
-                let (mut lcode, at_1) = self.compile_arith_expr(&terms[0], term_loc, 1)?;
-                let (mut rcode, at_2) = self.compile_arith_expr(&terms[1], term_loc, 2)?;
+                debug_assert_eq!(terms.len(), 2);
 
-                code.append(&mut lcode);
-                code.append(&mut rcode);
+                let is_code = evaluator.compile_is(
+                    ArithInstructionIterator::new(
+                        RootArithPred::CompareNumber(cmp),
+                        &terms[0],
+                        &terms[1],
+                    )?,
+                    term_loc,
+                    CallPolicy::Default,
+                )?;
 
-                compare_number_instr!(cmp, at_1, at_2)
+                code.extend(is_code);
+
+                return Ok(());
             }
             InlinedClauseType::IsAtom(..) => match &terms[0] {
                 Term::Literal(_, Literal::Atom(..)) => {
                     instr!("$succeed")
                 }
-                Term::Var(ref vr, ref name) => {
+                Term::Var(vr, name) => {
                     self.marker.reset_arg(1);
 
-                    let r = self.marker.mark_non_callable(
+                    let r = self.marker.mark_inlined_var(
+                        Level::Shallow,
                         name.to_var_num().unwrap(),
-                        1,
                         term_loc,
                         vr,
                         code,
@@ -592,20 +566,20 @@ impl CodeGenerator {
             InlinedClauseType::IsAtomic(..) => match &terms[0] {
                 Term::AnonVar
                 | Term::Clause(..)
-                | Term::Cons(..)
+                | Term::ConsCell(..)
                 | Term::PartialString(..)
                 | Term::CompleteString(..) => {
                     instr!("$fail")
                 }
-                Term::Literal(..) => {
+                Term::Stream(..) | Term::Process(..) | Term::Literal(..) => {
                     instr!("$succeed")
                 }
-                Term::Var(ref vr, ref name) => {
+                Term::Var(vr, name) => {
                     self.marker.reset_arg(1);
 
-                    let r = self.marker.mark_non_callable(
+                    let r = self.marker.mark_inlined_var(
+                        Level::Shallow,
                         name.to_var_num().unwrap(),
-                        1,
                         term_loc,
                         vr,
                         code,
@@ -616,17 +590,17 @@ impl CodeGenerator {
             },
             InlinedClauseType::IsCompound(..) => match &terms[0] {
                 Term::Clause(..)
-                | Term::Cons(..)
+                | Term::ConsCell(..)
                 | Term::PartialString(..)
                 | Term::CompleteString(..) => {
                     instr!("$succeed")
                 }
-                Term::Var(ref vr, ref name) => {
+                Term::Var(vr, name) => {
                     self.marker.reset_arg(1);
 
-                    let r = self.marker.mark_non_callable(
+                    let r = self.marker.mark_inlined_var(
+                        Level::Shallow,
                         name.to_var_num().unwrap(),
-                        1,
                         term_loc,
                         vr,
                         code,
@@ -638,18 +612,18 @@ impl CodeGenerator {
                     instr!("$fail")
                 }
             },
-            InlinedClauseType::IsRational(..) => match terms[0] {
+            InlinedClauseType::IsRational(..) => match &terms[0] {
                 Term::Literal(
                     _,
                     Literal::Rational(_) | Literal::Fixnum(_) | Literal::Integer(_),
                 ) => {
                     instr!("$succeed")
                 }
-                Term::Var(ref vr, ref name) => {
+                Term::Var(vr, name) => {
                     self.marker.reset_arg(1);
-                    let r = self.marker.mark_non_callable(
+                    let r = self.marker.mark_inlined_var(
+                        Level::Shallow,
                         name.to_var_num().unwrap(),
-                        1,
                         term_loc,
                         vr,
                         code,
@@ -660,16 +634,16 @@ impl CodeGenerator {
                     instr!("$fail")
                 }
             },
-            InlinedClauseType::IsFloat(..) => match terms[0] {
+            InlinedClauseType::IsFloat(..) => match &terms[0] {
                 Term::Literal(_, Literal::F64(..)) => {
                     instr!("$succeed")
                 }
-                Term::Var(ref vr, ref name) => {
+                Term::Var(vr, name) => {
                     self.marker.reset_arg(1);
 
-                    let r = self.marker.mark_non_callable(
+                    let r = self.marker.mark_inlined_var(
+                        Level::Shallow,
                         name.to_var_num().unwrap(),
-                        1,
                         term_loc,
                         vr,
                         code,
@@ -681,7 +655,7 @@ impl CodeGenerator {
                     instr!("$fail")
                 }
             },
-            InlinedClauseType::IsNumber(..) => match terms[0] {
+            InlinedClauseType::IsNumber(..) => match &terms[0] {
                 Term::Literal(
                     _,
                     Literal::F64(..)
@@ -691,12 +665,12 @@ impl CodeGenerator {
                 ) => {
                     instr!("$succeed")
                 }
-                Term::Var(ref vr, ref name) => {
+                Term::Var(vr, name) => {
                     self.marker.reset_arg(1);
 
-                    let r = self.marker.mark_non_callable(
+                    let r = self.marker.mark_inlined_var(
+                        Level::Shallow,
                         name.to_var_num().unwrap(),
-                        1,
                         term_loc,
                         vr,
                         code,
@@ -708,16 +682,16 @@ impl CodeGenerator {
                     instr!("$fail")
                 }
             },
-            InlinedClauseType::IsNonVar(..) => match terms[0] {
+            InlinedClauseType::IsNonVar(..) => match &terms[0] {
                 Term::AnonVar => {
                     instr!("$fail")
                 }
-                Term::Var(ref vr, ref name) => {
+                Term::Var(vr, name) => {
                     self.marker.reset_arg(1);
 
-                    let r = self.marker.mark_non_callable(
+                    let r = self.marker.mark_inlined_var(
+                        Level::Shallow,
                         name.to_var_num().unwrap(),
-                        1,
                         term_loc,
                         vr,
                         code,
@@ -733,12 +707,12 @@ impl CodeGenerator {
                 Term::Literal(_, Literal::Integer(_)) | Term::Literal(_, Literal::Fixnum(_)) => {
                     instr!("$succeed")
                 }
-                Term::Var(ref vr, name) => {
+                Term::Var(vr, name) => {
                     self.marker.reset_arg(1);
 
-                    let r = self.marker.mark_non_callable(
+                    let r = self.marker.mark_inlined_var(
+                        Level::Shallow,
                         name.to_var_num().unwrap(),
-                        1,
                         term_loc,
                         vr,
                         code,
@@ -750,23 +724,25 @@ impl CodeGenerator {
                     instr!("$fail")
                 }
             },
-            InlinedClauseType::IsVar(..) => match terms[0] {
+            InlinedClauseType::IsVar(..) => match &terms[0] {
                 Term::Literal(..)
                 | Term::Clause(..)
-                | Term::Cons(..)
+                | Term::ConsCell(..)
                 | Term::PartialString(..)
-                | Term::CompleteString(..) => {
+                | Term::CompleteString(..)
+                | Term::Stream(..)
+                | Term::Process(..) => {
                     instr!("$fail")
                 }
                 Term::AnonVar => {
                     instr!("$succeed")
                 }
-                Term::Var(ref vr, ref name) => {
+                Term::Var(vr, name) => {
                     self.marker.reset_arg(1);
 
-                    let r = self.marker.mark_non_callable(
+                    let r = self.marker.mark_inlined_var(
+                        Level::Shallow,
                         name.to_var_num().unwrap(),
-                        1,
                         term_loc,
                         vr,
                         code,
@@ -778,18 +754,8 @@ impl CodeGenerator {
         };
 
         // inlined predicates are never counted, so this overrides nothing.
-        self.add_call(code, call_instr, CallPolicy::Counted);
+        self.marker.add_call(code, call_instr, CallPolicy::Counted);
         Ok(())
-    }
-
-    fn compile_arith_expr(
-        &mut self,
-        term: &Term,
-        term_loc: GenContext,
-        arg: usize,
-    ) -> Result<ArithCont, ArithmeticError> {
-        let mut evaluator = ArithmeticEvaluator::new(&mut self.marker);
-        evaluator.compile_is(term, term_loc, arg)
     }
 
     fn compile_is_call(
@@ -799,84 +765,19 @@ impl CodeGenerator {
         term_loc: GenContext,
         call_policy: CallPolicy,
     ) -> Result<(), CompilationError> {
-        macro_rules! compile_expr {
-            ($self:expr, $terms:expr, $term_loc:expr, $code:expr) => {{
-                let (acode, at) = $self.compile_arith_expr($terms, $term_loc, 2)?;
-                $code.extend(acode.into_iter());
-                at
-            }};
-        }
-
         self.marker.reset_arg(2);
+        let evaluator = ArithmeticEvaluator::new(&mut self.marker);
 
-        let at = match terms[0] {
-            Term::Var(ref vr, ref name) => {
-                let var_num = name.to_var_num().unwrap();
+        debug_assert_eq!(terms.len(), 2);
 
-                if self.marker.var_data.records[var_num].num_occurrences > 1 {
-                    self.marker.mark_var::<QueryInstruction>(
-                        var_num,
-                        Level::Shallow,
-                        vr,
-                        term_loc,
-                        code,
-                    );
+        let is_code = evaluator.compile_is(
+            ArithInstructionIterator::new(RootArithPred::Is, &terms[0], &terms[1])?,
+            term_loc,
+            call_policy,
+        )?;
 
-                    self.marker.mark_safe_var_unconditionally(var_num);
-                    compile_expr!(self, &terms[1], term_loc, code)
-                } else {
-                    self.marker
-                        .mark_anon_var::<QueryInstruction>(Level::Shallow, term_loc, code);
+        code.extend(is_code);
 
-                    if let Term::Var(ref vr, ref var) = &terms[1] {
-                        let var_num = var.to_var_num().unwrap();
-
-                        // if var is an anonymous variable, insert
-                        // is/2 call so that an instantiation error is
-                        // thrown when the predicate is run.
-                        if self.marker.var_data.records[var_num].num_occurrences > 1 {
-                            self.marker.mark_var::<QueryInstruction>(
-                                var_num,
-                                Level::Shallow,
-                                vr,
-                                term_loc,
-                                code,
-                            );
-
-                            self.marker.mark_safe_var_unconditionally(var_num);
-
-                            let at = ArithmeticTerm::Reg(vr.get().norm());
-                            self.add_call(code, instr!("$get_number", at), call_policy);
-
-                            return Ok(());
-                        }
-                    }
-
-                    compile_expr!(self, &terms[1], term_loc, code)
-                }
-            }
-            Term::Literal(
-                ref cell,
-                c @ Literal::Integer(_)
-                | c @ Literal::F64(..)
-                | c @ Literal::Rational(_)
-                | c @ Literal::Fixnum(_),
-            ) => {
-                let v = HeapCellValue::from(c);
-
-                self.marker
-                    .mark_non_var::<QueryInstruction>(Level::Shallow, term_loc, cell, code);
-
-                code.push_back(instr!("put_constant", Level::Shallow, v, temp_v!(1)));
-                compile_expr!(self, &terms[1], term_loc, code)
-            }
-            _ => {
-                code.push_back(instr!("$fail"));
-                return Ok(());
-            }
-        };
-
-        self.add_call(code, instr!("is", temp_v!(1), at), call_policy);
         Ok(())
     }
 
@@ -954,26 +855,25 @@ impl CodeGenerator {
                                     self.marker.free_var(chunk_num, var_num);
                                 }
                             }
-                            &QueryTerm::Clause(
+                            QueryTerm::Clause(
                                 _,
                                 ClauseType::BuiltIn(BuiltInClauseType::Is(..)),
-                                ref terms,
+                                terms,
                                 call_policy,
                             ) => self.compile_is_call(
                                 terms,
                                 branch_code_stack.code(code),
                                 term_loc,
-                                call_policy,
+                                *call_policy,
                             )?,
-                            &QueryTerm::Clause(_, ClauseType::Inlined(ref ct), ref terms, _) => {
-                                self.compile_inlined(
+                            QueryTerm::Clause(_, ClauseType::Inlined(ct), terms, _) => self
+                                .compile_inlined(
                                     ct,
                                     terms,
                                     term_loc,
                                     branch_code_stack.code(code),
-                                )?
-                            }
-                            &QueryTerm::Fail => {
+                                )?,
+                            QueryTerm::Fail => {
                                 branch_code_stack.code(code).push_back(instr!("$fail"));
                             }
                             term @ &QueryTerm::Clause(..) => {
@@ -1106,8 +1006,8 @@ impl CodeGenerator {
         code.extend(query);
 
         match term {
-            &QueryTerm::Clause(_, ref ct, _, call_policy) => {
-                self.add_call(code, ct.to_instr(), call_policy);
+            QueryTerm::Clause(_, ct, _, call_policy) => {
+                self.marker.add_call(code, ct.to_instr(), *call_policy);
             }
             _ => unreachable!(),
         };
@@ -1119,27 +1019,25 @@ impl CodeGenerator {
         let mut optimal_index = 0;
 
         'outer: for (right, clause) in clauses.iter().enumerate() {
-            if let Some(args) = clause.args() {
-                for (instantiated_arg_index, arg) in args.iter().enumerate() {
-                    if !matches!(arg, Term::Var(..) | Term::AnonVar) {
-                        if optimal_index != instantiated_arg_index {
-                            if left >= right {
-                                optimal_index = instantiated_arg_index;
-                                continue 'outer;
-                            }
-
-                            subseqs.push(ClauseSpan {
-                                left,
-                                right,
-                                instantiated_arg_index: optimal_index,
-                            });
-
+            for (instantiated_arg_index, arg) in clause.args().iter().enumerate() {
+                if !matches!(arg, Term::Var(..) | Term::AnonVar) {
+                    if optimal_index != instantiated_arg_index {
+                        if left >= right {
                             optimal_index = instantiated_arg_index;
-                            left = right;
+                            continue 'outer;
                         }
 
-                        continue 'outer;
+                        subseqs.push(ClauseSpan {
+                            left,
+                            right,
+                            instantiated_arg_index: NonZero::new(optimal_index + 1),
+                        });
+
+                        optimal_index = instantiated_arg_index;
+                        left = right;
                     }
+
+                    continue 'outer;
                 }
             }
 
@@ -1147,7 +1045,7 @@ impl CodeGenerator {
                 subseqs.push(ClauseSpan {
                     left,
                     right,
-                    instantiated_arg_index: optimal_index,
+                    instantiated_arg_index: NonZero::new(optimal_index + 1),
                 });
             }
 
@@ -1156,7 +1054,7 @@ impl CodeGenerator {
             subseqs.push(ClauseSpan {
                 left: right,
                 right: right + 1,
-                instantiated_arg_index: optimal_index,
+                instantiated_arg_index: NonZero::new(optimal_index + 1),
             });
 
             left = right + 1;
@@ -1166,7 +1064,7 @@ impl CodeGenerator {
             subseqs.push(ClauseSpan {
                 left,
                 right: clauses.len(),
-                instantiated_arg_index: optimal_index,
+                instantiated_arg_index: NonZero::new(optimal_index + 1),
             });
         }
 
@@ -1176,20 +1074,32 @@ impl CodeGenerator {
     fn compile_pred_subseq<I: Indexer>(
         &mut self,
         clauses: &mut [PredicateClause],
-        optimal_index: usize,
+        optimal_index: Option<NonZero<usize>>, // if None, the predicate is unindexed
+        is_last_subseq: bool,
     ) -> Result<Code, CompilationError> {
         let mut code = VecDeque::new();
-        let mut code_offsets =
-            CodeOffsets::new(I::new(), optimal_index + 1, self.settings.non_counted_bt);
+        let mut code_offsets = CodeOffsets::<I>::new(
+            self.f64_tbl,
+            self.settings.non_counted_bt,
+            clauses[0].arity(),
+        );
 
         let mut skip_stub_try_me_else = false;
         let clauses_len = clauses.len();
+        let optimal_index = optimal_index.or_else(|| {
+            if self.settings.is_extensible {
+                // plan for indices from the first arg since they may yet be added
+                NonZero::new(1)
+            } else {
+                None
+            }
+        });
+
+        let index_loc = code.len();
 
         for (i, clause) in clauses.iter_mut().enumerate() {
+            let prev_clause_code_len = code.len();
             self.marker.reset();
-
-            let mut clause_index_info = ClauseIndexInfo::new(code.len());
-
             let clause_code = match clause {
                 PredicateClause::Fact(fact, var_data) => {
                     let var_data = std::mem::take(var_data);
@@ -1211,43 +1121,102 @@ impl CodeGenerator {
                 code.push_back(choice);
             } else if self.settings.is_extensible {
                 /*
-                   generate stub choice instructions for extensible
-                   predicates. if predicates are added to either the
-                   inner or outer thread of choice instructions,
-                   these stubs will be used, and surrounding indexing
-                   instructions modified accordingly.
+                generate stub choice instructions for extensible
+                predicates. if predicates are added to either the
+                inner or outer thread of choice instructions,
+                these stubs will be used, and surrounding indexing
+                instructions modified accordingly.
 
-                   until then, the v offset of SwitchOnTerm will skip
-                   over them.
-                */
+                until then, the v offset of SwitchOnTerm will skip
+                over them.
+                 */
 
                 code.push_front(self.settings.internal_try_me_else(0));
                 skip_stub_try_me_else = !self.settings.is_dynamic();
             }
 
-            let arg = clause.args().and_then(|args| args.get(optimal_index));
+            if let Some(optimal_index) = optimal_index.map(NonZero::get)
+                && (clauses_len > 1 || self.settings.is_extensible)
+            {
+                let clause_offset = code.len();
 
-            if let Some(arg) = arg {
-                let index = code.len();
+                for (arg_index, arg) in clause.args().iter().enumerate().skip(optimal_index - 1) {
+                    // go from 1-based to 0-based index
+                    let index_key = OptArgIndexKey::from(arg);
 
-                if clauses_len > 1 || self.settings.is_extensible {
-                    code_offsets.index_term(arg, index, &mut clause_index_info);
+                    if !matches!(self.indexing_specs.get(arg_index), IndexingSpec::NoIndexing) {
+                        if arg_index == optimal_index - 1 {
+                            code_offsets.index_key(
+                                index_key,
+                                |is_initial_index, non_counted_bt| {
+                                    I::compute_index(
+                                        is_initial_index,
+                                        clause_offset,
+                                        non_counted_bt,
+                                    )
+                                },
+                            );
+                        }
+
+                        code_offsets.map_clause_offset_to_arg_key(
+                            arg_index,
+                            index_key,
+                            clause_offset,
+                        );
+                    }
                 }
             }
 
-            self.skeleton.clauses.push_back(clause_index_info);
-            code.extend(clause_code.into_iter());
+            self.skeleton.clause_indices.push_back(ClauseIndex {
+                index_loc: if optimal_index.is_some() {
+                    Some(index_loc)
+                } else {
+                    None
+                },
+                clause_start: prev_clause_code_len,
+            });
+
+            code.extend(clause_code);
         }
 
-        let index_code = if clauses_len > 1 || self.settings.is_extensible {
-            code_offsets.compute_indices(skip_stub_try_me_else)
+        let index_code_is_empty = if let Some(optimal_index) = optimal_index
+            && !code_offsets.no_indices()
+        {
+            let is_extensible = self.predicate_info.is_dynamic
+                || ((self.predicate_info.is_multifile || self.predicate_info.is_discontiguous)
+                    && is_last_subseq);
+
+            let (var_offset, index_code) = code_offsets.compute_indices(
+                is_extensible,
+                optimal_index.get() - 1,
+                &self.indexing_specs,
+                skip_stub_try_me_else,
+            );
+
+            if !index_code.is_empty() {
+                code.push_front(Instruction::IndexingCode {
+                    var_offset,
+                    code: index_code,
+                    specs: self.indexing_specs.clone(),
+                    arity: clauses[0].arity(),
+                    is_extensible,
+                });
+
+                false
+            } else {
+                true
+            }
         } else {
-            vec![]
+            if optimal_index.is_some() {
+                for clause_index in &mut self.skeleton.clause_indices {
+                    clause_index.index_loc = None;
+                }
+            }
+
+            true
         };
 
-        if !index_code.is_empty() {
-            code.push_front(Instruction::IndexingCode(index_code));
-        } else if clauses.len() == 1 && self.settings.is_extensible {
+        if index_code_is_empty && clauses.len() == 1 && self.settings.is_extensible {
             // the condition is the value of skip_stub_try_me_else, which is
             // true if the predicate is not dynamic. This operation must apply
             // to dynamic predicates also, though.
@@ -1264,9 +1233,8 @@ impl CodeGenerator {
         mut clauses: Vec<PredicateClause>,
     ) -> Result<Code, CompilationError> {
         let mut code = Code::new();
-
         let split_pred = Self::split_predicate(&clauses);
-        let multi_seq = split_pred.len() > 1;
+        let num_segments = split_pred.len();
 
         for ClauseSpan {
             left,
@@ -1274,22 +1242,24 @@ impl CodeGenerator {
             instantiated_arg_index,
         } in split_pred
         {
-            let skel_lower_bound = self.skeleton.clauses.len();
+            let skel_lower_bound = self.skeleton.clause_indices.len();
             let code_segment = if self.settings.is_dynamic() {
-                self.compile_pred_subseq::<DynamicCodeIndices>(
+                self.compile_pred_subseq::<DynamicIndexedChoiceInstruction>(
                     &mut clauses[left..right],
                     instantiated_arg_index,
+                    right == num_segments,
                 )?
             } else {
-                self.compile_pred_subseq::<StaticCodeIndices>(
+                self.compile_pred_subseq::<StaticIndexedChoiceInstruction>(
                     &mut clauses[left..right],
                     instantiated_arg_index,
+                    right == num_segments,
                 )?
             };
 
             let clause_start_offset = code.len();
 
-            if multi_seq {
+            if num_segments > 1 {
                 let choice = match left {
                     0 => self.settings.try_me_else(code_segment.len() + 1),
                     _ if right == clauses.len() => self.settings.trust_me(),
@@ -1302,18 +1272,22 @@ impl CodeGenerator {
             }
 
             if self.settings.is_extensible {
-                let segment_is_indexed = code_segment[0].to_indexing_line().is_some();
+                let segment_is_indexed =
+                    matches!(code_segment[0], Instruction::IndexingCode { .. });
 
-                for clause_index_info in
-                    self.skeleton.clauses.make_contiguous()[skel_lower_bound..].iter_mut()
+                for clause_index_info in self
+                    .skeleton
+                    .clause_indices
+                    .iter_mut()
+                    .skip(skel_lower_bound)
                 {
                     clause_index_info.clause_start +=
                         clause_start_offset + 2 * (segment_is_indexed as usize);
-                    clause_index_info.opt_arg_index_key += clause_start_offset + 1;
+                    clause_index_info.add_to_index_loc(clause_start_offset + 1);
                 }
             }
 
-            code.extend(code_segment.into_iter());
+            code.extend(code_segment);
         }
 
         Ok(code)

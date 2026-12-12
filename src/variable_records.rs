@@ -23,7 +23,7 @@ pub struct BranchDesignator {
 impl BranchDesignator {
     #[inline]
     pub fn is_sub_branch(&self) -> bool {
-        self.branch_num.branch_num.num_gt(&0)
+        self.branch_num.0.branch_num.num_gt(&0)
     }
 }
 
@@ -48,7 +48,7 @@ impl VarSafetyStatus {
     pub(crate) fn needed_if(needed: bool, branch_designator: &BranchDesignator) -> Self {
         if needed {
             VarSafetyStatus::Needed
-        } else if branch_designator.branch_num.branch_num.num_eq(&0) {
+        } else if branch_designator.branch_num.0.branch_num.is_zero() {
             VarSafetyStatus::GloballyUnneeded
         } else {
             VarSafetyStatus::LocallyUnneeded(branch_designator.clone())
@@ -104,10 +104,8 @@ impl VarAlloc {
     #[inline]
     pub(crate) fn set_register(&mut self, reg_num: usize) {
         match self {
-            VarAlloc::Perm(ref mut p, _) => *p = reg_num,
-            VarAlloc::Temp {
-                ref mut temp_reg, ..
-            } => *temp_reg = reg_num,
+            VarAlloc::Perm(p, _) => *p = reg_num,
+            VarAlloc::Temp { temp_reg, .. } => *temp_reg = reg_num,
         };
     }
 }
@@ -166,14 +164,14 @@ pub struct VariableRecords(Vec<VariableRecord>);
 impl Deref for VariableRecords {
     type Target = Vec<VariableRecord>;
 
-    #[inline(always)]
+    #[inline]
     fn deref(&self) -> &Self::Target {
         &self.0
     }
 }
 
 impl DerefMut for VariableRecords {
-    #[inline(always)]
+    #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0
     }
@@ -220,13 +218,11 @@ impl VariableRecords {
                             temp_var_data,
                             ..
                         } = &mut record.allocation
+                            && cn_u == term_loc.chunk_num()
+                            && u != var_gen_index
+                            && !temp_var_data.uses_reg(reg)
                         {
-                            if cn_u == term_loc.chunk_num()
-                                && u != var_gen_index
-                                && !temp_var_data.uses_reg(reg)
-                            {
-                                temp_var_data.no_use_set.insert(reg);
-                            }
+                            temp_var_data.no_use_set.insert(reg);
                         }
                     }
                 }

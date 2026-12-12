@@ -2,18 +2,16 @@ use std::cell::UnsafeCell;
 use std::sync::Arc;
 use std::{fmt, mem, ptr};
 
+use arcu::Rcu;
 use arcu::atomic::Arcu;
 use arcu::epoch_counters::GlobalEpochCounterPool;
 use arcu::rcu_ref::RcuRef;
-use arcu::Rcu;
-use fxhash::FxBuildHasher;
-use indexmap::IndexMap;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 
 use crate::machine::heap::AllocError;
 use crate::machine::machine_indices::IndexPtr;
-use crate::raw_block::RawBlock;
 use crate::raw_block::RawBlockTraits;
+use crate::raw_block::{RawBlock, RawBlockConcurrent};
 
 use ordered_float::OrderedFloat;
 
@@ -58,7 +56,7 @@ impl<T: RawBlockTraits> From<Arc<ConcurrentOffsetTable<T>>> for OffsetTableImpl<
 }
 
 impl<T: fmt::Debug + RawBlockTraits> OffsetTableImpl<T> {
-    #[inline(always)]
+    #[inline]
     pub fn new() -> Result<Self, AllocError> {
         Ok(Self(
             InnerOffsetTableImpl::Serial(SerialOffsetTable::new()?),
@@ -93,8 +91,9 @@ impl<T: fmt::Debug + RawBlockTraits> OffsetTableImpl<T> {
                         // this shouldn't be able to fail
                         let raw_block =
                             Arc::try_unwrap(table.block.replace(RawBlock::empty_block())).unwrap();
-                        self.0 =
-                            InnerOffsetTableImpl::Serial(SerialOffsetTable { block: raw_block });
+                        self.0 = InnerOffsetTableImpl::Serial(SerialOffsetTable {
+                            block: raw_block.into(),
+                        });
                         Ok(())
                     }
                     Err(table_arc) => {
@@ -130,7 +129,7 @@ struct SerialOffsetTable<T: RawBlockTraits> {
 
 #[derive(Debug)]
 pub struct ConcurrentOffsetTable<T: RawBlockTraits> {
-    block: Arcu<RawBlock<T>, GlobalEpochCounterPool>,
+    block: Arcu<RawBlock<T, RawBlockConcurrent>, GlobalEpochCounterPool>,
     growth_lock: RwLock<()>,
     offset_locks: RwLock<Vec<RwLock<()>>>,
 }
@@ -146,7 +145,7 @@ enum InnerOffsetTableImpl<T: RawBlockTraits> {
 }
 
 impl<T: RawBlockTraits> InnerOffsetTableImpl<T> {
-    #[inline(always)]
+    #[inline]
     fn build_with(&mut self, value: T) -> usize {
         match self {
             Self::Concurrent(concurrent_tbl) => concurrent_tbl.build_with(value),
@@ -154,7 +153,7 @@ impl<T: RawBlockTraits> InnerOffsetTableImpl<T> {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     fn with_entry<R, F: FnOnce(&T) -> R>(&self, offset: usize, f: F) -> R {
         match self {
             Self::Concurrent(concurrent_tbl) => concurrent_tbl.with_entry(offset, f),
@@ -162,7 +161,7 @@ impl<T: RawBlockTraits> InnerOffsetTableImpl<T> {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     fn with_entry_mut<R, F: FnOnce(&mut T) -> R>(&mut self, offset: usize, f: F) -> R {
         match self {
             Self::Concurrent(concurrent_tbl) => concurrent_tbl.with_entry_mut(offset, f),
@@ -202,6 +201,28 @@ impl OffsetTable<IndexPtr> for OffsetTableImpl<IndexPtr> {
     }
 }
 
+impl OffsetTable<OrderedFloat<f64>> for OffsetTableImpl<OrderedFloat<f64>> {
+    type Offset = F64Offset;
+
+    fn build_with(&mut self, value: OrderedFloat<f64>) -> F64Offset {
+        F64Offset(self.0.build_with(value))
+    }
+
+    #[inline]
+    fn with_entry<R, F: FnOnce(&OrderedFloat<f64>) -> R>(&self, offset: F64Offset, f: F) -> R {
+        self.0.with_entry(offset.into(), f)
+    }
+
+    #[inline]
+    fn with_entry_mut<R, F: FnOnce(&mut OrderedFloat<f64>) -> R>(
+        &mut self,
+        offset: F64Offset,
+        f: F,
+    ) -> R {
+        self.0.with_entry_mut(offset.into(), f)
+    }
+}
+
 impl<T: RawBlockTraits> SerialOffsetTable<T> {
     #[inline]
     fn new() -> Result<Self, AllocError> {
@@ -211,31 +232,34 @@ impl<T: RawBlockTraits> SerialOffsetTable<T> {
     }
 
     unsafe fn build_with(&mut self, value: T) -> usize {
-        let mut ptr;
+        unsafe {
+            let mut ptr;
 
-        loop {
-            ptr = self.block.alloc(size_of::<T>());
+            loop {
+                ptr = self.block.alloc(size_of::<T>());
 
-            if ptr.is_null() {
-                let new_block = self.block.grow_new().unwrap();
-                self.block = new_block;
-            } else {
-                break;
+                if ptr.is_null() {
+                    let new_block = self.block.grow_new().unwrap();
+                    self.block = new_block;
+                } else {
+                    break;
+                }
             }
-        }
 
-        ptr::write(ptr as *mut T, value);
-        ptr.addr() - self.block.base.addr()
+            ptr::write(ptr as *mut T, value);
+            // SAFETY: `ptr` was obtained from `self.block.alloc()`
+            self.block.get_offset(ptr)
+        }
     }
 
     #[inline]
     unsafe fn lookup(&self, offset: usize) -> &T {
-        &*self.block.base.add(offset).cast::<T>()
+        unsafe { &*self.block.get_unchecked(offset).cast::<T>() }
     }
 
     #[inline]
     unsafe fn lookup_mut(&mut self, offset: usize) -> &mut T {
-        &mut *self.block.base.add(offset).cast::<T>().cast_mut()
+        unsafe { &mut *self.block.get_unchecked(offset).cast::<T>().cast_mut() }
     }
 
     #[allow(clippy::wrong_self_convention)]
@@ -248,8 +272,9 @@ impl<T: RawBlockTraits> SerialOffsetTable<T> {
         };
 
         let serial_tbl = mem::replace(self, empty_serial_tbl);
-        let num_tbl_entries = serial_tbl.block.size() / size_of::<T>();
-        let block = Arcu::new(serial_tbl.block, GlobalEpochCounterPool);
+        let num_tbl_entries = serial_tbl.block.used_bytes() / size_of::<T>();
+        let raw_block: RawBlock<T, RawBlockConcurrent> = serial_tbl.block.into();
+        let block = Arcu::new(raw_block, GlobalEpochCounterPool);
 
         let offset_locks: Vec<RwLock<()>> = (0..num_tbl_entries).map(|_| RwLock::new(())).collect();
 
@@ -283,7 +308,7 @@ impl<T: RawBlockTraits> ConcurrentOffsetTable<T> {
             }
         }
 
-        let new_tbl_sz = block_epoch.size() / size_of::<T>();
+        let new_tbl_sz = block_epoch.used_bytes() / size_of::<T>();
         let mut offset_locks = self.offset_locks.write();
 
         offset_locks.resize_with(new_tbl_sz, || RwLock::new(()));
@@ -292,7 +317,8 @@ impl<T: RawBlockTraits> ConcurrentOffsetTable<T> {
             ptr::write(ptr as *mut T, value);
         }
 
-        let value = ptr.addr() - block_epoch.base.addr();
+        // SAFETY: `ptr` was obtained from `block_epoch.alloc()`
+        let value = unsafe { block_epoch.get_offset(ptr) };
 
         // AtomTable would have to update the index table at this point
         // explicit drop to ensure we don't accidentally drop it early
@@ -307,7 +333,7 @@ impl<T: RawBlockTraits> ConcurrentOffsetTable<T> {
         let inner_offset_lock = outer_offset_lock[offset / size_of::<T>()].read();
 
         let rcu_ref = RcuRef::try_map(self.block.read(), |raw_block| unsafe {
-            raw_block.base.add(offset).cast::<T>().as_ref()
+            raw_block.get_unchecked(offset).cast::<T>().as_ref()
         })
         .expect("offset valid");
 
@@ -326,8 +352,7 @@ impl<T: RawBlockTraits> ConcurrentOffsetTable<T> {
 
         let rcu_ref = RcuRef::try_map(self.block.read(), |raw_block| unsafe {
             raw_block
-                .base
-                .add(offset)
+                .get_unchecked(offset)
                 .cast_mut()
                 .cast::<UnsafeCell<T>>()
                 .as_ref()
@@ -354,146 +379,14 @@ impl<T: fmt::Debug + RawBlockTraits> Default for ConcurrentOffsetTable<T> {
     }
 }
 
-/*
- * indirection_tbl maps f64 values to unique offsets so predicate indices on floats work correctly.
- */
-
-#[derive(Debug)]
-pub struct ConcurrentF64Table {
-    indirection_tbl: Mutex<IndexMap<OrderedFloat<f64>, F64Offset, FxBuildHasher>>,
-    offset_tbl: ConcurrentOffsetTable<OrderedFloat<f64>>,
-}
-
-#[derive(Debug)]
-pub struct SerialF64Table {
-    indirection_tbl: IndexMap<OrderedFloat<f64>, F64Offset, FxBuildHasher>,
-    offset_tbl: SerialOffsetTable<OrderedFloat<f64>>,
-}
-
-#[derive(Debug)]
-pub enum F64Table {
-    Serial(SerialF64Table),
-    #[allow(dead_code)]
-    Concurrent(Arc<ConcurrentF64Table>),
-}
-
-impl F64Table {
-    pub fn new() -> Result<Self, AllocError> {
-        Ok(Self::Serial(SerialF64Table {
-            indirection_tbl: IndexMap::with_hasher(FxBuildHasher::new()),
-            offset_tbl: SerialOffsetTable::new()?,
-        }))
-    }
-
-    pub fn build_with(&mut self, value: OrderedFloat<f64>) -> F64Offset {
-        match self {
-            F64Table::Serial(serial_tbl) => {
-                if let Some(offset) = serial_tbl.indirection_tbl.get(&value).cloned() {
-                    return offset;
-                }
-
-                let offset = F64Offset(unsafe { serial_tbl.offset_tbl.build_with(value) });
-                serial_tbl.indirection_tbl.insert(value, offset);
-
-                offset
-            }
-            F64Table::Concurrent(concurrent_tbl) => {
-                // FIXME: there is a race condition here when called on two Eq value's
-                // which breaks the invariant indirection_tbl is meant to enforce.
-                // Since this branch is never invoked, it does no harm, but that
-                // that will eventually change.
-                {
-                    let indirection_tbl = concurrent_tbl.indirection_tbl.lock();
-
-                    if let Some(offset) = indirection_tbl.get(&value).cloned() {
-                        return offset;
-                    }
-                }
-
-                let offset = F64Offset(concurrent_tbl.offset_tbl.build_with(value));
-                concurrent_tbl.indirection_tbl.lock().insert(value, offset);
-                offset
-            }
-        }
-    }
-
-    #[inline]
-    pub fn get_entry(&self, offset: F64Offset) -> OrderedFloat<f64> {
-        match self {
-            F64Table::Serial(serial_tbl) => unsafe { *serial_tbl.offset_tbl.lookup(offset.into()) },
-            F64Table::Concurrent(concurrent_tbl) => concurrent_tbl
-                .offset_tbl
-                .with_entry(offset.into(), |value| *value),
-        }
-    }
-
-    #[must_use = "the returned concurrent table must be absorbed into the owned F64Table"]
-    pub fn single_to_concurrent(&mut self) -> Arc<ConcurrentF64Table> {
-        match self {
-            F64Table::Serial(serial_tbl) => {
-                let offset_tbl = serial_tbl.offset_tbl.to_concurrent();
-
-                Arc::new(ConcurrentF64Table {
-                    indirection_tbl: Mutex::new(mem::replace(
-                        &mut serial_tbl.indirection_tbl,
-                        IndexMap::with_hasher(FxBuildHasher::new()),
-                    )),
-                    offset_tbl,
-                })
-            }
-            F64Table::Concurrent(concurrent_tbl) => concurrent_tbl.clone(),
-        }
-    }
-
-    #[must_use = "the transition to a single-threaded offset table may fail if the concurrent table is held from multiple places"]
-    pub fn concurrent_to_single(&mut self) -> Result<(), ()> {
-        match self {
-            F64Table::Serial { .. } => Ok(()),
-            F64Table::Concurrent(concurrent_f64_tbl) => {
-                let table_arc = std::mem::replace(
-                    concurrent_f64_tbl,
-                    Arc::new(ConcurrentF64Table {
-                        indirection_tbl: Mutex::new(IndexMap::with_hasher(FxBuildHasher::new())),
-                        offset_tbl: ConcurrentOffsetTable::default(),
-                    }),
-                );
-
-                match Arc::try_unwrap(table_arc) {
-                    Ok(ConcurrentF64Table {
-                        indirection_tbl,
-                        offset_tbl,
-                    }) => {
-                        // this was the only instance of the concurrent table, as such
-                        // at this point no build_with/with_entry{_mut} call can be in-progress/made
-
-                        // this shouldn't be able to fail
-                        let raw_block =
-                            Arc::try_unwrap(offset_tbl.block.replace(RawBlock::empty_block()))
-                                .unwrap();
-                        *self = Self::Serial(SerialF64Table {
-                            indirection_tbl: indirection_tbl.into_inner(),
-                            offset_tbl: SerialOffsetTable { block: raw_block },
-                        });
-
-                        Ok(())
-                    }
-                    Err(table_arc) => {
-                        *concurrent_f64_tbl = table_arc;
-                        Err(())
-                    }
-                }
-            }
-        }
-    }
-}
-
 pub type CodeIndexTable = OffsetTableImpl<IndexPtr>;
+pub type F64Table = OffsetTableImpl<OrderedFloat<f64>>;
 
 #[derive(Clone, Copy, Debug)]
 pub struct F64Offset(usize);
 
 impl From<usize> for F64Offset {
-    #[inline(always)]
+    #[inline]
     fn from(offset: usize) -> Self {
         Self(offset)
     }
@@ -509,21 +402,21 @@ impl From<F64Offset> for usize {
 pub struct CodeIndexOffset(usize);
 
 impl From<usize> for CodeIndexOffset {
-    #[inline(always)]
+    #[inline]
     fn from(offset: usize) -> Self {
         Self(offset)
     }
 }
 
 impl From<CodeIndexOffset> for usize {
-    #[inline(always)]
+    #[inline]
     fn from(val: CodeIndexOffset) -> Self {
         val.0
     }
 }
 
 impl CodeIndexOffset {
-    #[inline(always)]
+    #[inline]
     pub fn to_u64(self) -> u64 {
         self.0 as u64
     }
@@ -536,7 +429,7 @@ impl fmt::Display for CodeIndexOffset {
 }
 
 impl F64Offset {
-    #[inline(always)]
+    #[inline]
     pub fn to_u64(self) -> u64 {
         self.0 as u64
     }

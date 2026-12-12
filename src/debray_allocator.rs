@@ -15,6 +15,7 @@ use indexmap::IndexMap;
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 
 pub type BranchHits = IndexMap<usize, BitVec, FxBuildHasher>; // key: var_num, value: branch arm occurrences.
 
@@ -106,7 +107,7 @@ impl BranchStack {
         let branch_num = self
             .last()
             .map(|occurrences| occurrences.current_branch_num.clone())
-            .unwrap_or_else(|| BranchNumber::default());
+            .unwrap_or_default();
 
         BranchDesignator { branch_num }
     }
@@ -157,7 +158,7 @@ impl DebrayAllocator {
 
         for var_num in subsumed_hits {
             match &mut self.var_data.records[var_num].allocation {
-                VarAlloc::Perm(_, ref mut allocation) => {
+                VarAlloc::Perm(_, allocation) => {
                     if let PermVarAllocation::Done {
                         shallow_safety,
                         deep_safety,
@@ -201,7 +202,7 @@ impl DebrayAllocator {
             },
         );
 
-        let branch_designator = self.branch_stack.current_branch_designator();
+        let branch_designator = Arc::new(self.branch_stack.current_branch_designator());
 
         let (deep_safety, shallow_safety) = match self.branch_stack.last_mut() {
             Some(latest_branch) => {
@@ -336,13 +337,11 @@ impl DebrayAllocator {
 
                 if let VarAlloc::Temp { temp_var_data, .. } =
                     &self.var_data.records[t_var].allocation
-                {
-                    if !temp_var_data
+                    && !temp_var_data
                         .use_set
                         .contains(&(GenContext::Last(chunk_num), k))
-                    {
-                        return Some((t_var, self.alloc_with_ca(t_var)));
-                    }
+                {
+                    return Some((t_var, self.alloc_with_ca(t_var)));
                 }
 
                 None
@@ -449,6 +448,48 @@ impl DebrayAllocator {
         p
     }
 
+    pub(crate) fn mark_inlined_var(
+        &mut self,
+        lvl: Level,
+        var_num: usize,
+        term_loc: GenContext,
+        vr: &Cell<VarReg>,
+        code: &mut CodeDeque,
+    ) -> RegType {
+        match self.get_binding(var_num) {
+            RegType::Temp(t) if t != 0 => RegType::Temp(t),
+            RegType::Perm(p) if p != 0 => {
+                // first of all, the variable needs to be marked if
+                // the allocation is pending; secondly, it needs to be
+                // reallocated to a temporary register if it's in the
+                // last call of a shallow inlined/"non-callable"
+                // predicate, and hasn't already been placed in one.
+                let call_mark_var = matches!(
+                    self.var_data.records[var_num].allocation,
+                    VarAlloc::Perm(_, PermVarAllocation::Pending)
+                ) || (self.in_tail_position
+                    && matches!(term_loc, GenContext::Last(_))
+                    && matches!(vr.get(), VarReg::Norm(_))
+                    && matches!(lvl, Level::Shallow));
+
+                if call_mark_var {
+                    self.mark_var::<QueryInstruction>(var_num, lvl, vr, term_loc, code);
+                } else {
+                    self.increment_running_count(var_num);
+                }
+
+                match vr.get() {
+                    VarReg::ArgAndNorm(_, k) => temp_v!(k),
+                    VarReg::Norm(_) => RegType::Perm(p),
+                }
+            }
+            _ => {
+                self.mark_var::<QueryInstruction>(var_num, lvl, vr, term_loc, code);
+                vr.get().norm()
+            }
+        }
+    }
+
     pub(crate) fn add_reg_to_free_list(&mut self, r: RegType) {
         if let RegType::Temp(r) = r {
             self.in_use.remove(r);
@@ -460,7 +501,7 @@ impl DebrayAllocator {
         self.temp_free_list.clear();
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn get_binding(&self, var_num: usize) -> RegType {
         self.var_data.records[var_num].allocation.as_reg_type()
     }
@@ -505,30 +546,6 @@ impl DebrayAllocator {
         }
     }
 
-    pub(crate) fn mark_safe_var_unconditionally(&mut self, var_num: usize) {
-        let branch_designator = self.branch_stack.current_branch_designator();
-
-        match &mut self.var_data.records[var_num].allocation {
-            VarAlloc::Perm(
-                _,
-                PermVarAllocation::Done {
-                    deep_safety,
-                    shallow_safety,
-                    ..
-                },
-            ) => {
-                *deep_safety = VarSafetyStatus::unneeded(&branch_designator);
-                *shallow_safety = VarSafetyStatus::unneeded(&branch_designator);
-            }
-            VarAlloc::Temp { safety, .. } => {
-                *safety = VarSafetyStatus::unneeded(&branch_designator);
-            }
-            _ => {
-                unreachable!()
-            }
-        }
-    }
-
     fn mark_safe_var(&mut self, var_num: usize, lvl: Level, term_loc: GenContext) {
         let branch_designator = self.branch_stack.current_branch_designator();
 
@@ -550,8 +567,7 @@ impl DebrayAllocator {
                 } else if let Some(&temp_var_num) = self.shallow_temp_mappings.get(&self.arg_c) {
                     match &mut self.var_data.records[temp_var_num].allocation {
                         VarAlloc::Temp {
-                            ref mut to_perm_var_num,
-                            ..
+                            to_perm_var_num, ..
                         } => {
                             *to_perm_var_num = Some(var_num);
                         }
@@ -559,7 +575,7 @@ impl DebrayAllocator {
                     }
                 }
             }
-            VarAlloc::Temp { ref mut safety, .. } => {
+            VarAlloc::Temp { safety, .. } => {
                 *safety = VarSafetyStatus::GloballyUnneeded;
             }
             _ => {
@@ -577,13 +593,7 @@ impl DebrayAllocator {
         let branch_designator = self.branch_stack.current_branch_designator();
 
         match &mut self.var_data.records[var_num].allocation {
-            VarAlloc::Perm(
-                _,
-                PermVarAllocation::Done {
-                    ref mut shallow_safety,
-                    ..
-                },
-            ) => {
+            VarAlloc::Perm(_, PermVarAllocation::Done { shallow_safety, .. }) => {
                 if !self.in_tail_position
                     || self
                         .branch_stack
@@ -610,16 +620,10 @@ impl DebrayAllocator {
         var_num: usize,
         r: RegType,
     ) -> Instruction {
-        let branch_designator = self.branch_stack.current_branch_designator();
+        let branch_designator = Arc::new(self.branch_stack.current_branch_designator());
 
         match &mut self.var_data.records[var_num].allocation {
-            VarAlloc::Perm(
-                _,
-                PermVarAllocation::Done {
-                    ref mut deep_safety,
-                    ..
-                },
-            ) => {
+            VarAlloc::Perm(_, PermVarAllocation::Done { deep_safety, .. }) => {
                 if self
                     .branch_stack
                     .safety_unneeded_in_branch(deep_safety, &branch_designator)
@@ -630,7 +634,7 @@ impl DebrayAllocator {
                     Target::unsafe_subterm_to_value(r)
                 }
             }
-            VarAlloc::Temp { ref mut safety, .. } => {
+            VarAlloc::Temp { safety, .. } => {
                 if self
                     .branch_stack
                     .safety_unneeded_in_branch(safety, &branch_designator)
@@ -793,13 +797,10 @@ impl Allocator for DebrayAllocator {
                 self.arg_c += 1;
             }
             Level::Deep if is_new_var => {
-                if let GenContext::Head = term_loc {
-                    if self.occurs_shallowly_in_head(var_num, r.reg_num()) {
-                        code.push_back(self.subterm_to_value::<Target>(var_num, r));
-                    } else {
-                        self.mark_safe_var(var_num, lvl, term_loc);
-                        code.push_back(Target::subterm_to_variable(r));
-                    }
+                if let GenContext::Head = term_loc
+                    && self.occurs_shallowly_in_head(var_num, r.reg_num())
+                {
+                    code.push_back(self.subterm_to_value::<Target>(var_num, r));
                 } else {
                     self.mark_safe_var(var_num, lvl, term_loc);
                     code.push_back(Target::subterm_to_variable(r));
@@ -854,12 +855,12 @@ impl Allocator for DebrayAllocator {
     fn reset(&mut self) {
         self.perm_lb = 1;
         self.shallow_temp_mappings.clear();
-        self.in_use.clear();
+        self.in_use.make_empty();
         self.temp_free_list.clear();
     }
 
     fn reset_contents(&mut self) {
-        self.in_use.clear();
+        self.in_use.make_empty();
         self.shallow_temp_mappings.clear();
         self.temp_free_list.clear();
     }
@@ -873,7 +874,7 @@ impl Allocator for DebrayAllocator {
         self.arity = args.len();
 
         for (idx, arg) in args.iter().enumerate() {
-            if let Term::Var(_, ref var) = arg {
+            if let Term::Var(_, var) = arg {
                 let var_num = var.to_var_num().unwrap();
                 let r = self.get_binding(var_num);
 
@@ -894,7 +895,7 @@ impl Allocator for DebrayAllocator {
         self.temp_lb = arity + 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn max_reg_allocated(&self) -> usize {
         std::cmp::max(self.temp_lb, self.arg_c)
     }

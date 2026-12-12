@@ -2,24 +2,26 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+use crate::arena::stream_insts::ByteStream;
+use crate::arena::stream_layout::Stream;
 use crate::atom_table;
-use crate::heap_iter::{stackful_post_order_iter, NonListElider};
+use crate::heap_iter::{NonListElider, stackful_post_order_iter};
 use crate::machine::heap::AllocError;
 use crate::machine::machine_indices::VarKey;
 use crate::machine::mock_wam::CompositeOpDir;
 use crate::machine::{
-    ArenaHeaderTag, Fixnum, Number, BREAK_FROM_DISPATCH_LOOP_LOC, LIB_QUERY_SUCCESS,
+    ArenaHeaderTag, BREAK_FROM_DISPATCH_LOOP_LOC, Fixnum, LIB_QUERY_SUCCESS, Number,
 };
 use crate::offset_table::*;
 use crate::parser::ast::{Var, VarPtr};
 use crate::parser::parser::{Parser, Tokens};
-use crate::read::{write_term_to_heap, TermWriteResult};
+use crate::read::{TermWriteResult, write_term_to_heap};
 use crate::types::UntypedArenaPtr;
 
 use dashu::{Integer, Rational};
 use indexmap::IndexMap;
 
-use super::{streams::Stream, Atom, AtomCell, HeapCellValue, HeapCellValueTag, Machine};
+use super::{Atom, AtomCell, HeapCellValue, HeapCellValueTag, Machine};
 
 #[cfg(test)]
 mod tests;
@@ -121,37 +123,37 @@ impl Term {
     }
 
     /// Creates a conjunction, giving the atom `true` if empty.
-    pub fn conjunction(value: impl IntoIterator<Item = Term>) -> Self {
+    pub fn conjunction(
+        value: impl IntoIterator<Item = Term, IntoIter: DoubleEndedIterator>,
+    ) -> Self {
         Term::try_conjunction(value).unwrap_or(Term::atom("true"))
     }
 
     /// Creates a conjunction, giving `None` if empty.
-    pub fn try_conjunction(value: impl IntoIterator<Item = Term>) -> Option<Self> {
-        let mut iter = value.into_iter();
-        iter.next().map(|first| {
-            if let Some(rest) = Term::try_conjunction(iter) {
-                Term::compound(",", [first, rest])
-            } else {
-                first
-            }
-        })
+    pub fn try_conjunction(
+        value: impl IntoIterator<Item = Term, IntoIter: DoubleEndedIterator>,
+    ) -> Option<Self> {
+        value
+            .into_iter()
+            .rev()
+            .reduce(|acc, prev| Term::compound(",", [prev, acc]))
     }
 
     /// Creates a disjunction, giving the atom `false` if empty.
-    pub fn disjunction(value: impl IntoIterator<Item = Term>) -> Self {
+    pub fn disjunction(
+        value: impl IntoIterator<Item = Term, IntoIter: DoubleEndedIterator>,
+    ) -> Self {
         Term::try_disjunction(value).unwrap_or(Term::atom("false"))
     }
 
     /// Creates a disjunction, giving `None` if empty.
-    pub fn try_disjunction(value: impl IntoIterator<Item = Term>) -> Option<Self> {
-        let mut iter = value.into_iter();
-        iter.next().map(|first| {
-            if let Some(rest) = Term::try_disjunction(iter) {
-                Term::compound(";", [first, rest])
-            } else {
-                first
-            }
-        })
+    pub fn try_disjunction(
+        value: impl IntoIterator<Item = Term, IntoIter: DoubleEndedIterator>,
+    ) -> Option<Self> {
+        value
+            .into_iter()
+            .rev()
+            .reduce(|acc, prev| Term::compound(";", [prev, acc]))
     }
 }
 
@@ -310,9 +312,12 @@ impl Term {
                             _ => { unreachable!() },
                         }
                     } else {
-                        match_untyped_arena_ptr!(ptr,
-                            (ArenaHeaderTag::Stream, stream) => {
-                                let stream_term = if let Some(alias) = stream.options().get_alias() {
+                        match ptr.get_tag() {
+                            ArenaHeaderTag::Dropped => {
+                                term_stack.push(Term::atom("$dropped_value"));
+                            }
+                            _ if let Some(stream) = Stream::from_tag(ptr) => {
+                                let stream_term = if let Some(alias) = stream.options.get_alias() {
                                     Term::atom(alias.as_str().to_string())
                                 } else {
                                     Term::compound("$stream", [
@@ -321,13 +326,8 @@ impl Term {
                                 };
                                 term_stack.push(stream_term);
                             }
-                            (ArenaHeaderTag::Dropped, _stream) => {
-                                term_stack.push(Term::atom("$dropped_value"));
-                            }
-                            _ => {
-                                unreachable!();
-                            }
-                        );
+                            _ => unreachable!(),
+                        }
                     }
                 }
                 (HeapCellValueTag::Atom, (name, arity)) => {
@@ -348,7 +348,7 @@ impl Term {
                 }
                 (HeapCellValueTag::PStrLoc, pstr_loc) => {
                     let tail = term_stack.pop().unwrap();
-                    let char_iter = iter.base_iter.heap.char_iter(pstr_loc);
+                    let c_iter = iter.base_iter.heap.char_iter(pstr_loc);
 
                     match tail {
                         Term::Atom(atom) => {
@@ -357,17 +357,17 @@ impl Term {
                             }
                         },
                         Term::List(l) if l.is_empty() => {
-                            term_stack.push(Term::String(char_iter.collect()));
+                            term_stack.push(Term::String(c_iter.collect()));
                         }
                         Term::List(l) => {
-                            let mut list: Vec<Term> = char_iter
+                            let mut list: Vec<Term> = c_iter
                                 .map(|x| Term::Atom(x.to_string()))
                                 .collect();
                             list.extend(l.into_iter());
                             term_stack.push(Term::List(list));
                         },
                         _ => {
-                            let mut list: Vec<Term> = char_iter
+                            let mut list: Vec<Term> = c_iter
                                 .map(|x| Term::Atom(x.to_string()))
                                 .collect();
 
@@ -462,11 +462,12 @@ impl Iterator for QueryState<'_> {
             let exception_term =
                 Term::from_heapcell(machine, machine.machine_st.heap[h], &mut var_names.clone());
 
-            if let Term::Compound(functor, args) = &exception_term {
-                if functor == "error" && args.len() == 2 {
-                    // We have an error
-                    return Some(Err(exception_term));
-                }
+            if let Term::Compound(functor, args) = &exception_term
+                && functor == "error"
+                && args.len() == 2
+            {
+                // We have an error
+                return Some(Err(exception_term));
             }
 
             // We have an exception that is not an error
@@ -513,13 +514,13 @@ impl Iterator for QueryState<'_> {
                     .unwrap();
                 let term_idx =
                     var_dict.get_index_of(&VarKey::VarPtr(Var::from(term_str.clone()).into()));
-                if let Some(idx) = term_idx {
-                    if idx < var_name_idx {
-                        let new_term = Term::Var(var_name);
-                        let new_var_name = term_str.into();
-                        term = new_term;
-                        var_name = new_var_name;
-                    }
+                if let Some(idx) = term_idx
+                    && idx < var_name_idx
+                {
+                    let new_term = Term::Var(var_name);
+                    let new_var_name = term_str.into();
+                    term = new_term;
+                    var_name = new_var_name;
                 }
             }
 
@@ -583,10 +584,9 @@ impl Machine {
 
     /// Runs a query.
     pub fn run_query(&mut self, query: impl Into<String>) -> QueryState<'_> {
-        let mut parser = Parser::new(
-            Stream::from_owned_string(query.into(), &mut self.machine_st.arena),
-            &mut self.machine_st,
-        );
+        let byte_stream = ByteStream::from_string(query.into());
+
+        let mut parser = Parser::new(byte_stream, &mut self.machine_st);
         let op_dir = CompositeOpDir::new(&self.indices.op_dir, None);
         let term = parser
             .read_term(&op_dir, Tokens::Default)

@@ -70,14 +70,13 @@ impl PrologBenchmark {
     }
 
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    pub fn setup(&self) -> impl FnMut() -> Vec<LeafAnswer> {
+    pub fn setup(&self) -> impl FnMut() -> Vec<LeafAnswer> + use<> {
         let mut machine = self.make_machine();
         let query = self.query;
         move || {
-            use criterion::black_box;
-            black_box(
+            std::hint::black_box(
                 machine
-                    .run_query(black_box(query))
+                    .run_query(std::hint::black_box(query))
                     .collect::<Result<Vec<_>, _>>()
                     .unwrap(),
             )

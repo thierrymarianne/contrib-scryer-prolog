@@ -395,12 +395,9 @@ dispatch_prep_((G1 ; G2), B, Conts) :-
           cont_list_goal(IConts2, Cont2),
           cont_list_goal(IConts3, Cont3),
           Cont0 = '$call'(builtins:staggered_if_then(Cont2, Cont3))
-       ;  dispatch_prep(G1, B, IConts0),
-          dispatch_prep(G2, B, IConts1),
-          cont_list_goal(IConts0, Cont0)
+       ;  dispatch_prep(G1, B, IConts0)
        )
-    ;  dispatch_prep(G1, B1, IConts0),
-       cont_list_goal(IConts0, Cont0)
+    ;  dispatch_prep(G1, B1, IConts0)
     ),
     dispatch_prep(G2, B, IConts1),
     cont_list_goal(IConts0, Cont0),
@@ -1092,7 +1089,7 @@ setof(Template, Goal, Solution) :-
           '$fail'
        ;  '$head_is_dynamic'(Module, H) ->
           '$clause_body_is_valid'(B),
-          Module:'$clause'(H, B)
+          '$module_call'(Module, '$clause'(H, B, _, _, _, _))
        ;  throw(error(permission_error(access, private_procedure, Name/Arity),
                       clause/2))
        )
@@ -1115,7 +1112,7 @@ clause(H, B) :-
           '$fail'
        ;  '$head_is_dynamic'(user, H) ->
           '$clause_body_is_valid'(B),
-          '$clause'(H, B)
+          '$clause'(H, B, _, _, _, _)
        ;  throw(error(permission_error(access, private_procedure, Name/Arity),
                       clause/2))
        )
@@ -1172,33 +1169,13 @@ retract(Clause0) :-
        retract_module_clause(Head, Body, Module)
     ).
 
-retract_clauses([L-P | Ps], Head, Body, Name, Arity, Module) :-
-    '$invoke_clause_at_p'(Head, Body, L, P, N, Module),
-    (  integer(N) ->
-       '$retract_clause'(Name, Arity, N, Module)
-    ;  true % the clause at index N has already been retracted in this
-            % case but unify (Head :- Body) anyway.
-    ),
-    (  Ps == [] -> !
-    ;  true
-    ).
-retract_clauses([_ | Ps], Head, Body, Name, Arity, Module) :-
-    retract_clauses(Ps, Head, Body, Name, Arity, Module).
-
-call_retract_helper(Head, Body, P, Module) :-
+call_retract(Head, Body, Module) :-
     (  Module == user ->
        ClauseQualifier = builtins
     ;  ClauseQualifier = Module
     ),
-    ClauseQualifier:'$clause'(Head, Body),
-    % ensure '$get_clause_p'/3 is not the last clause so it can
-    % recover the choice point of '$clause' if necessary.
-    '$get_clause_p'(Head, P, Module),
-    true.
-
-call_retract(Head, Body, Name, Arity, Module) :-
-    findall(P, builtins:call_retract_helper(Head, Body, P, Module), Ps),
-    retract_clauses(Ps, Head, Body, Name, Arity, Module).
+    '$module_call'(ClauseQualifier, '$clause'(Head, Body, ClauseLoc, IndexLoc, CCLoc, CCIndexLoc)),
+    '$retract_clause'(ClauseLoc, IndexLoc, CCLoc, CCIndexLoc).
 
 retract_clause(Head, Body) :-
     (  var(Head) ->
@@ -1213,7 +1190,7 @@ retract_clause(Head, Body) :-
        ;  '$no_such_predicate'(user, Head) ->
           '$fail'
        ;  '$head_is_dynamic'(user, Head) ->
-          call_retract(Head, Body, Name, Arity, user)
+          call_retract(Head, Body, user)
        ;  throw(error(permission_error(modify, static_procedure, Name/Arity), retract/1))
        )
     ;  throw(error(type_error(callable, Head), retract/1))
@@ -1227,7 +1204,7 @@ retract_module_clause(Head, Body, Module) :-
        (  '$no_such_predicate'(Module, Head) ->
           '$fail'
        ;  '$head_is_dynamic'(Module, Head) ->
-          call_retract(Head, Body, Name, Arity, Module)
+          call_retract(Head, Body, Module)
        ;  throw(error(permission_error(modify, static_procedure, Name/Arity), retract/1))
        )
     ;  throw(error(type_error(callable, Head), retract/1))
@@ -1506,7 +1483,7 @@ atom_chars(Atom, List) :-
 %% atom_codes(?Atom, ?Codes).
 %
 % Relates an atom with a string in codes representation. It can be used to convert
-% between atoms and strings. However, codes is not the default representation of double quoutes
+% between atoms and strings. However, codes is not the default representation of double quoted
 % strings in Scryer Prolog. Examples:
 %
 % ```
@@ -2091,8 +2068,14 @@ is_stream_position(position_and_lines_read(P, L)) :-
     ( var(L) ; integer(L), L >= 0 ),
     !.
 
-check_stream_property(D, direction, D) :-
-    ( var(D) -> true ; lists:member(D, [input, output, input_output]), ! ).
+:- indexing(check_stream_property(+, -, -)).
+
+check_stream_property(input, direction, D) :-
+    ( var(D) -> true ; D = input ).
+check_stream_property(output, direction, D) :-
+    ( var(D) -> true ; D = output ).
+check_stream_property(input_output, direction, D) :-
+    ( var(D) -> true ; D = input_output ).
 check_stream_property(file_name(F), file_name, F) :-
     ( var(F) -> true ; atom(F) ).
 check_stream_property(mode(M), mode, M) :-

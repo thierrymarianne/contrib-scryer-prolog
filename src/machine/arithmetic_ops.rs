@@ -1,10 +1,10 @@
 use dashu::base::{Abs, Gcd, Signed, UnsignedAbs};
-use dashu::integer::fast_div::ConstDivisor;
 use dashu::integer::IBig;
+use dashu::integer::fast_div::ConstDivisor;
 use divrem::*;
 use num_order::NumOrd;
 
-use crate::arena::*;
+use crate::arena::alloc::*;
 use crate::arithmetic::*;
 use crate::atom_table::*;
 use crate::forms::*;
@@ -20,7 +20,6 @@ use ordered_float::{Float, OrderedFloat};
 
 use std::cmp;
 use std::convert::TryFrom;
-use std::f64;
 
 macro_rules! try_numeric_result {
     ($e: expr, $stub_gen: expr) => {
@@ -329,10 +328,10 @@ pub(crate) fn int_pow(n1: Number, n2: Number, arena: &mut Arena) -> Result<Numbe
                 let n = Number::Fixnum(n1);
                 Err(numerical_type_error(ValidType::Float, n, stub_gen))
             } else {
-                if let Ok(n2_u) = u32::try_from(n2_i) {
-                    if let Some(result) = n1_i.checked_pow(n2_u) {
-                        return Ok(Number::arena_from(result, arena));
-                    }
+                if let Ok(n2_u) = u32::try_from(n2_i)
+                    && let Some(result) = n1_i.checked_pow(n2_u)
+                {
+                    return Ok(Number::arena_from(result, arena));
                 }
 
                 let n1 = Integer::from(n1_i);
@@ -467,6 +466,13 @@ pub(crate) fn max(n1: Number, n2: Number) -> Result<Number, MachineStubGen> {
 
             match OrderedFloat(f1).cmp(&OrderedFloat(f2)) {
                 cmp::Ordering::Less => Ok(n2),
+                cmp::Ordering::Equal if f1 == 0.0 && f2 == 0.0 => Ok(Number::Float(OrderedFloat(
+                    if f1.is_sign_negative() && f2.is_sign_negative() {
+                        -0.0
+                    } else {
+                        0.0
+                    },
+                ))),
                 cmp::Ordering::Equal => {
                     // Note: n1 and n2 were compared as floats,
                     // so we return the second argument as a floating point value.
@@ -514,9 +520,16 @@ pub(crate) fn min(n1: Number, n2: Number) -> Result<Number, MachineStubGen> {
 
             match OrderedFloat(f1).cmp(&OrderedFloat(f2)) {
                 cmp::Ordering::Less => Ok(n1),
+                cmp::Ordering::Equal if f1 == 0.0 && f2 == 0.0 => Ok(Number::Float(OrderedFloat(
+                    if f1.is_sign_negative() || f2.is_sign_negative() {
+                        -0.0
+                    } else {
+                        0.0
+                    },
+                ))),
                 cmp::Ordering::Equal => {
                     // Note: n1 and n2 were compared as floats,
-                    // so we return the first argument as a floating point value.
+                    // so we return the second argument as a floating point value.
                     Ok(Number::Float(OrderedFloat(f1)))
                 }
                 cmp::Ordering::Greater => Ok(n2),
@@ -1006,7 +1019,7 @@ pub(crate) fn tan(n1: Number) -> Result<f64, MachineStubGen> {
 
 #[inline]
 pub(crate) fn log(n1: Number) -> Result<f64, MachineStubGen> {
-    unary_float_fn_template(n1, |f| f.log(f64::consts::E))
+    unary_float_fn_template(n1, |f| f.log(std::f64::consts::E))
 }
 
 #[inline]
@@ -1121,7 +1134,7 @@ impl MachineState {
     pub fn get_number(&mut self, at: &ArithmeticTerm) -> Result<Number, MachineStub> {
         let value = match at {
             &ArithmeticTerm::Reg(r) => self.store(self.deref(self[r])),
-            &ArithmeticTerm::IntermReg(i) => self.registers[i],
+            &ArithmeticTerm::Interm(o) => self.heap[self.s_offset + o],
             ArithmeticTerm::Number(n) => return Ok(*n),
         };
 
@@ -1357,11 +1370,11 @@ impl MachineState {
                     } else if arity == 0 {
                         match name {
                             atom!("pi") => {
-                                interms.push(Number::Float(OrderedFloat(f64::consts::PI)));
+                                interms.push(Number::Float(OrderedFloat(std::f64::consts::PI)));
                                 continue;
                             }
                             atom!("e") => {
-                                interms.push(Number::Float(OrderedFloat(f64::consts::E)));
+                                interms.push(Number::Float(OrderedFloat(std::f64::consts::E)));
                                 continue;
                             }
                             atom!("epsilon") => {
@@ -1387,14 +1400,16 @@ impl MachineState {
                     let fl = self.arena.f64_tbl.get_entry(offset);
                     interms.push(Number::Float(fl));
                 }
-                (HeapCellValueTag::Cons, ptr) => {
-                    match_untyped_arena_ptr!(ptr,
-                         (ArenaHeaderTag::Integer, n) => {
-                             interms.push(Number::Integer(n));
-                         }
-                         (ArenaHeaderTag::Rational, r) => {
-                             interms.push(Number::Rational(r));
-                         }
+                (HeapCellValueTag::Cons, cons_ptr) => {
+                    match cons_ptr.get_tag() {
+                        ArenaHeaderTag::Integer => {
+                            let n = unsafe { cons_ptr.as_typed_ptr::<Integer>() };
+                            interms.push(Number::Integer(n));
+                        }
+                        ArenaHeaderTag::Rational => {
+                            let r = unsafe { cons_ptr.as_typed_ptr::<Rational>() };
+                            interms.push(Number::Rational(r));
+                        }
                          _ => {
                              std::mem::drop(iter);
 
@@ -1403,7 +1418,7 @@ impl MachineState {
 
                              return Err(self.error_form(type_error, stub));
                          }
-                    )
+                    }
                 }
                 (HeapCellValueTag::Var | HeapCellValueTag::AttrVar) => {
                     std::mem::drop(iter);

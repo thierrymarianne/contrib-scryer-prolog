@@ -19,24 +19,23 @@ and for each field: we add to the pointer until we're aligned to the next data t
 and finally we add the pointer the size of what we've written.
 */
 
-use crate::arena::Arena;
+use crate::arena::alloc::Arena;
 use crate::atom_table::Atom;
 use crate::forms::Number;
 use crate::machine::machine_errors::DomainErrorType;
 use crate::parser::ast::{Fixnum, MightNotFitInFixnum};
 
 use dashu::Integer;
-use libffi::middle::{Arg, Cif, CodePtr, Type};
+use libffi::middle::{Arg, Cif, CodePtr, Ret, Type};
 use libloading::{Library, Symbol};
 use ordered_float::OrderedFloat;
 use std::alloc::{self, Layout};
 use std::collections::HashMap;
 use std::error::Error;
-use std::ffi::{c_char, c_void, CStr, CString};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::fmt::Debug;
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
-use std::ops::Deref;
 use std::ptr::NonNull;
 
 pub struct FunctionDefinition {
@@ -55,7 +54,9 @@ pub struct FunctionImpl {
 
 impl FunctionImpl {
     unsafe fn call_void(&self, args: &[Arg], _: &mut Arena) -> Result<Value, FfiError> {
-        self.cif.call::<()>(self.code_ptr, args);
+        unsafe {
+            self.cif.call_return_into(self.code_ptr, args, Ret::void());
+        }
         Ok(Value::Number(Number::Fixnum(Fixnum::build_with(0))))
     }
 
@@ -64,7 +65,7 @@ impl FunctionImpl {
         Integer: From<T>,
         T: Copy + TryInto<i64> + MightNotFitInFixnum,
     {
-        let n = self.cif.call::<T>(self.code_ptr, args);
+        let n = unsafe { self.cif.call::<T>(self.code_ptr, args) };
         Ok(Value::Number(fixnum!(Number, n, arena)))
     }
 
@@ -72,7 +73,7 @@ impl FunctionImpl {
     where
         T: Into<f64>,
     {
-        let n = self.cif.call::<T>(self.code_ptr, args);
+        let n = unsafe { self.cif.call::<T>(self.code_ptr, args) };
         Ok(Value::Number(Number::Float(OrderedFloat(n.into()))))
     }
 
@@ -114,12 +115,8 @@ impl FunctionImpl {
         let alloc = FfiStruct::new(layout, FfiAllocator::Rust)?;
 
         unsafe {
-            libffi::raw::ffi_call(
-                self.cif.as_raw_ptr(),
-                Some(*self.code_ptr.as_safe_fun()),
-                alloc.ptr.as_ptr(),
-                args.as_ptr() as *mut *mut c_void,
-            )
+            self.cif
+                .call_return_into(self.code_ptr, args, alloc.as_ret())
         };
 
         let struct_val =
@@ -152,7 +149,7 @@ impl FunctionImpl {
                 FfiType::Ptr => FunctionImpl::call_ptr,
                 FfiType::CStr => FunctionImpl::call_cstr,
                 FfiType::Struct(name) => {
-                    return unsafe { self.call_struct(name, args, arena, structs_table) }
+                    return unsafe { self.call_struct(name, args, arena, structs_table) };
                 }
             };
         unsafe { call_fn(self, args, arena) }
@@ -207,7 +204,9 @@ impl StructImpl {
                 .extend(Layout::new::<T>())
                 .map_err(|_| FfiError::LayoutError)?;
             *layout = new_layout;
-            ptr.byte_offset(offset as isize).cast::<T>().write(val);
+            unsafe {
+                ptr.byte_offset(offset as isize).cast::<T>().write(val);
+            }
             Ok(())
         }
 
@@ -268,7 +267,7 @@ impl StructImpl {
                     .extend(Layout::new::<T>())
                     .map_err(|_| FfiError::LayoutError)?;
                 *layout = new_layout;
-                let n = std::ptr::read::<T>(ptr.byte_offset(offset as isize).cast());
+                let n = unsafe { std::ptr::read::<T>(ptr.byte_offset(offset as isize).cast()) };
                 Ok(n)
             }
 
@@ -281,7 +280,7 @@ impl StructImpl {
                 T: Copy + TryInto<i64> + MightNotFitInFixnum,
                 Integer: From<T>,
             {
-                let n = read_primitive::<T>(ptr, layout)?;
+                let n = unsafe { read_primitive::<T>(ptr, layout)? };
                 Ok(Value::Number(fixnum!(Number, n, arena)))
             }
 
@@ -292,7 +291,7 @@ impl StructImpl {
             where
                 T: Into<f64>,
             {
-                let n = read_primitive::<T>(ptr, layout)?;
+                let n = unsafe { read_primitive::<T>(ptr, layout)? };
                 Ok(Value::Number(Number::Float(OrderedFloat(n.into()))))
             }
 
@@ -336,54 +335,14 @@ impl StructImpl {
                             substruct_type.read(field_ptr, *substruct, struct_table, arena)?;
                         Ok(struct_val)
                     }
-                    FfiType::Void => return Err(FfiError::VoidArgumentType),
+                    FfiType::Void => {
+                        return Err(FfiError::UnsupportedArgumentType(Some(atom!("void"))));
+                    }
                 };
                 returns.push(val?);
             }
             Ok(Value::Struct(struct_name, returns))
         }
-    }
-}
-
-struct PointerArgs<'a, 'val> {
-    memory: Vec<Arg>,
-    phantom: PhantomData<&'a mut ArgValue<'val>>,
-}
-
-impl<'args, 'val> PointerArgs<'args, 'val> {
-    fn new(args: &'args [ArgValue<'val>]) -> Self {
-        let args = args
-            .iter()
-            .map(|arg| match arg {
-                ArgValue::U8(a) => libffi::middle::arg(a),
-                ArgValue::I8(a) => libffi::middle::arg(a),
-                ArgValue::U16(a) => libffi::middle::arg(a),
-                ArgValue::I16(a) => libffi::middle::arg(a),
-                ArgValue::U32(a) => libffi::middle::arg(a),
-                ArgValue::I32(a) => libffi::middle::arg(a),
-                ArgValue::U64(a) => libffi::middle::arg(a),
-                ArgValue::I64(a) => libffi::middle::arg(a),
-                ArgValue::F32(a) => libffi::middle::arg(a),
-                ArgValue::F64(a) => libffi::middle::arg(a),
-                ArgValue::Ptr(ptr, _) => Arg::new(ptr),
-                ArgValue::Struct(s) => unsafe {
-                    std::mem::transmute::<*mut c_void, Arg>(s.ptr.as_ptr())
-                },
-            })
-            .collect();
-
-        PointerArgs {
-            memory: args,
-            phantom: PhantomData,
-        }
-    }
-}
-
-impl Deref for PointerArgs<'_, '_> {
-    type Target = [Arg];
-
-    fn deref(&self) -> &Self::Target {
-        &self.memory
     }
 }
 
@@ -543,7 +502,7 @@ impl<'val> ArgValue<'val> {
                     args,
                 )?))
             }
-            FfiType::Void => Err(FfiError::VoidArgumentType),
+            FfiType::Void => Err(FfiError::UnsupportedArgumentType(Some(atom!("void")))),
         }
     }
 
@@ -567,6 +526,28 @@ impl<'val> ArgValue<'val> {
             .zip(types)
             .map(|(arg, arg_type)| ArgValue::new(arg, arg_type, structs_table))
             .collect::<Result<Vec<_>, _>>()
+    }
+
+    fn as_arg<'res, 'this: 'res>(&'this self) -> Arg<'res>
+    where
+        'val: 'res,
+    {
+        match self {
+            ArgValue::U8(a) => libffi::middle::arg(a),
+            ArgValue::I8(a) => libffi::middle::arg(a),
+            ArgValue::U16(a) => libffi::middle::arg(a),
+            ArgValue::I16(a) => libffi::middle::arg(a),
+            ArgValue::U32(a) => libffi::middle::arg(a),
+            ArgValue::I32(a) => libffi::middle::arg(a),
+            ArgValue::U64(a) => libffi::middle::arg(a),
+            ArgValue::I64(a) => libffi::middle::arg(a),
+            ArgValue::F32(a) => libffi::middle::arg(a),
+            ArgValue::F64(a) => libffi::middle::arg(a),
+            ArgValue::Ptr(ptr, _) => Arg::new(ptr),
+            ArgValue::Struct(s) => unsafe {
+                std::mem::transmute::<*mut c_void, Arg>(s.ptr.as_ptr())
+            },
+        }
     }
 }
 
@@ -628,6 +609,10 @@ impl FfiStruct {
             allocator,
         })
     }
+
+    fn as_ret(&self) -> libffi::middle::Ret<'_> {
+        unsafe { std::mem::transmute::<*mut c_void, Ret>(self.ptr.as_ptr()) }
+    }
 }
 
 impl Drop for FfiStruct {
@@ -680,9 +665,7 @@ impl ForeignFunctionTable {
         let mut ff_table: ForeignFunctionTable = Default::default();
         let library = unsafe { Library::new(library_name) }?;
         for function in functions {
-            let symbol_name: CString = CString::new(&*function.name.as_str())?;
-            let code_ptr: Symbol<*mut c_void> =
-                unsafe { library.get(symbol_name.as_bytes_with_nul()) }?;
+            let code_ptr: Symbol<*mut c_void> = unsafe { library.get(&*function.name.as_str()) }?;
             let args: Vec<_> = function.args.iter().map(FfiType::from_atom).collect();
             let return_type = FfiType::from_atom(&function.return_value);
 
@@ -727,7 +710,7 @@ impl ForeignFunctionTable {
             &self.structs,
         )?;
 
-        let args = PointerArgs::new(&args);
+        let args: Vec<_> = args.iter().map(|v| v.as_arg()).collect();
 
         fn_impl.call(&args, arena, &self.structs)
     }
@@ -755,7 +738,7 @@ impl ForeignFunctionTable {
         }
 
         match FfiType::from_atom(&kind) {
-            FfiType::Void => Err(FfiError::VoidArgumentType),
+            FfiType::Void => Err(FfiError::UnsupportedArgumentType(Some(atom!("void")))),
             FfiType::Bool => {
                 let val = args.as_int::<i8>()?;
                 let init = match val {
@@ -808,7 +791,7 @@ impl ForeignFunctionTable {
             T: Copy + TryInto<i64> + MightNotFitInFixnum,
             Integer: From<T>,
         {
-            let n = ptr.cast::<T>().read();
+            let n = unsafe { ptr.cast::<T>().read() };
             Value::Number(fixnum!(Number, n, arena))
         }
 
@@ -819,7 +802,7 @@ impl ForeignFunctionTable {
         };
 
         match FfiType::from_atom(&kind) {
-            FfiType::Void => Err(FfiError::VoidArgumentType),
+            FfiType::Void => Err(FfiError::UnsupportedArgumentType(Some(atom!("void")))),
             FfiType::U8 => Ok(unsafe { read_int::<u8>(ptr, arena) }),
             FfiType::Bool | FfiType::I8 => Ok(unsafe { read_int::<i8>(ptr, arena) }),
             FfiType::U16 => Ok(unsafe { read_int::<u16>(ptr, arena) }),
@@ -869,7 +852,7 @@ impl ForeignFunctionTable {
         };
 
         match FfiType::from_atom(&kind) {
-            FfiType::Void => return Err(FfiError::VoidArgumentType),
+            FfiType::Void => return Err(FfiError::UnsupportedArgumentType(Some(atom!("void")))),
             FfiType::Bool => deallocate_primitive::<bool>(allocator, ptr),
             FfiType::U8 => deallocate_primitive::<u8>(allocator, ptr),
             FfiType::I8 => deallocate_primitive::<i8>(allocator, ptr),
@@ -943,7 +926,7 @@ impl Value {
 
     fn as_ptr(&mut self) -> Result<*mut c_void, FfiError> {
         match self {
-            Value::CString(ref mut cstr) => Ok(cstr.as_ptr().cast_mut().cast()),
+            Value::CString(cstr) => Ok(cstr.as_ptr().cast_mut().cast()),
             Value::Number(Number::Fixnum(fixnum)) => Ok(std::ptr::with_exposed_provenance_mut(
                 fixnum.get_num() as usize,
             )),
@@ -966,10 +949,11 @@ impl Value {
 }
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum FfiError {
     ValueCast(Atom, Atom),
     ValueOutOfRange(DomainErrorType, Value),
-    VoidArgumentType,
+    UnsupportedArgumentType(Option<Atom>),
     FunctionNotFound(Atom, usize),
     StructNotFound(Atom),
     ArgCountMismatch {
@@ -987,6 +971,9 @@ pub enum FfiError {
     UnsupportedAbi,
     CStrFieldType,
     NullPtr,
+    #[doc(hidden)]
+    #[non_exhaustive]
+    Other,
 }
 
 #[derive(Debug)]
@@ -1008,6 +995,8 @@ impl From<libffi::low::Error> for FfiError {
         match value {
             libffi::low::Error::Typedef => FfiError::UnsupportedTypedef,
             libffi::low::Error::Abi => FfiError::UnsupportedAbi,
+            libffi::low::Error::ArgType => FfiError::UnsupportedArgumentType(None),
+            _ => FfiError::Other,
         }
     }
 }

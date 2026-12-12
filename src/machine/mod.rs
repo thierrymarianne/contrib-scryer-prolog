@@ -13,6 +13,7 @@ pub mod disjuncts;
 pub mod dispatch;
 pub mod gc;
 pub mod heap;
+pub mod indexing_scan;
 pub mod lib_machine;
 pub mod load_state;
 pub mod machine_errors;
@@ -28,31 +29,31 @@ pub mod system_calls;
 pub mod term_stream;
 pub mod unify;
 
-use crate::arena::*;
+use crate::arena::alloc::*;
+use crate::arena::stream_layout::*;
 use crate::arithmetic::*;
 use crate::atom_table::*;
 #[cfg(feature = "ffi")]
 use crate::ffi::ForeignFunctionTable;
 use crate::forms::*;
+use crate::indexing_iter::IndexedClauseView;
 use crate::instructions::*;
 use crate::machine::args::*;
 use crate::machine::compile::*;
 use crate::machine::copier::*;
 use crate::machine::heap::AllocError;
 use crate::machine::heap::*;
+use crate::machine::indexing_scan::*;
 use crate::machine::loader::*;
 use crate::machine::machine_errors::*;
 use crate::machine::machine_indices::*;
 use crate::machine::machine_state::*;
 use crate::machine::stack::*;
-use crate::machine::streams::*;
 use crate::offset_table::*;
 use crate::parser::ast::*;
 use crate::parser::dashu::{Integer, Rational};
 use crate::types::*;
 
-use indexmap::IndexMap;
-use lazy_static::lazy_static;
 use ordered_float::OrderedFloat;
 
 use rand::rngs::StdRng;
@@ -62,12 +63,10 @@ use std::env;
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::AtomicBool;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
 
-lazy_static! {
-    pub static ref INTERRUPT: AtomicBool = AtomicBool::new(false);
-}
+pub static INTERRUPT: AtomicBool = AtomicBool::new(false);
 
 /// An instance of Scryer Prolog.
 ///
@@ -234,12 +233,7 @@ impl Machine {
 
     /// Gets the current inference count.
     pub fn get_inference_count(&mut self) -> u64 {
-        self.machine_st
-            .cwil
-            .global_count
-            .clone()
-            .try_into()
-            .unwrap()
+        self.machine_st.cwil.global_count.try_into().unwrap()
     }
 
     /// Runs the predicate `key` in `module_name` until completion.
@@ -252,25 +246,49 @@ impl Machine {
         module_name: Atom,
         key: PredicateKey,
     ) -> std::process::ExitCode {
-        if let Some(module) = self.indices.modules.get(&module_name) {
-            if let Some(code_idx) = module.code_dir.get(&key) {
-                let index_ptr = self
-                    .machine_st
-                    .arena
-                    .code_index_tbl
-                    .get_entry(code_idx.into());
-                let p = index_ptr.local().unwrap();
+        if let Some(module) = self.indices.modules.get(&module_name)
+            && let Some(code_idx) = module.code_dir.get(&key)
+        {
+            let index_ptr = self
+                .machine_st
+                .arena
+                .code_index_tbl
+                .get_entry(code_idx.into());
+            let p = index_ptr.local().unwrap();
 
-                // Leave a halting choice point to backtrack to in case the predicate fails or throws.
-                if self.allocate_stub_choice_point().is_err() {
-                    return ExitCode::FAILURE;
-                }
-
-                self.machine_st.cp = BREAK_FROM_DISPATCH_LOOP_LOC;
-                self.machine_st.p = p;
-
-                return self.dispatch_loop();
+            // Leave a halting choice point to backtrack to in case the predicate fails or throws.
+            if self.allocate_stub_choice_point().is_err() {
+                return ExitCode::FAILURE;
             }
+
+            let stub_b = self.machine_st.b;
+            let e = self.machine_st.e;
+            self.machine_st.cp = BREAK_FROM_DISPATCH_LOOP_LOC;
+            self.machine_st.p = p;
+
+            let exit_code = self.dispatch_loop();
+
+            if self.machine_st.b == stub_b {
+                // The synthetic choice point is only a dispatch-loop sentinel
+                // for this deterministic call; do not retain its stack frame.
+                // An uncaught exception backtracks to it with `e` still pointing
+                // at environment frames above `stub_b`, so restore `e` as well.
+                let stub_frame = self.machine_st.stack.index_or_frame(stub_b);
+                let b = stub_frame.prelude.b;
+                let b0 = stub_frame.prelude.b0;
+                let tr = stub_frame.prelude.tr;
+                let h = stub_frame.prelude.h;
+
+                self.machine_st.b = b;
+                self.machine_st.b0 = b0;
+                self.machine_st.e = e;
+                self.machine_st.tr = tr;
+                self.machine_st.trail.truncate(tr);
+                self.machine_st.hb = h;
+                self.machine_st.stack.truncate(stub_b);
+            }
+
+            return exit_code;
         }
 
         unreachable!();
@@ -332,15 +350,15 @@ impl Machine {
 
         self.load_file(path_buf.to_str().unwrap(), stream);
 
-        if let Some(module) = self.indices.modules.get(&atom!("$atts")) {
-            if let Some(code_idx) = module.code_dir.get(&(atom!("driver"), 2)) {
-                let index_ptr = self
-                    .machine_st
-                    .arena
-                    .code_index_tbl
-                    .get_entry(code_idx.into());
-                self.machine_st.attr_var_init.verify_attrs_loc = index_ptr.local().unwrap();
-            }
+        if let Some(module) = self.indices.modules.get(&atom!("$atts"))
+            && let Some(code_idx) = module.code_dir.get(&(atom!("driver"), 2))
+        {
+            let index_ptr = self
+                .machine_st
+                .arena
+                .code_index_tbl
+                .get_entry(code_idx.into());
+            self.machine_st.attr_var_init.verify_attrs_loc = index_ptr.local().unwrap();
         }
     }
 
@@ -435,7 +453,7 @@ impl Machine {
             Instruction::ExecuteNumberLessThanOrEqual(ar_reg!(temp_v!(1)), ar_reg!(temp_v!(2))),
             Instruction::ExecuteNumberEqual(ar_reg!(temp_v!(1)), ar_reg!(temp_v!(2))),
             Instruction::ExecuteNumberNotEqual(ar_reg!(temp_v!(1)), ar_reg!(temp_v!(2))),
-            Instruction::ExecuteIs(temp_v!(1), ar_reg!(temp_v!(2))),
+            Instruction::ExecuteIs(ar_reg!(temp_v!(1)), ar_reg!(temp_v!(2))),
             Instruction::ExecuteAcyclicTerm,
             Instruction::ExecuteArg,
             Instruction::ExecuteCompare,
@@ -486,15 +504,9 @@ impl Machine {
             .set_stream(atom!("user_output"), self.user_output);
         self.indices
             .set_stream(atom!("user_error"), self.user_error);
-
-        let mut null_options = StreamOptions::default();
-        null_options.set_alias_to_atom_opt(Some(atom!("null_stream")));
-
-        self.indices
-            .set_stream(atom!("null_stream"), Stream::Null(null_options));
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn run_verify_attr_interrupt(&mut self, arity: usize) {
         let p = self.machine_st.attr_var_init.verify_attrs_loc;
         step_or_resource_error!(
@@ -506,44 +518,12 @@ impl Machine {
     fn next_clause_applicable(&mut self, mut offset: usize) -> bool {
         loop {
             match &self.code[offset] {
-                Instruction::IndexingCode(indexing_lines) => {
-                    let mut oip = 0;
-                    let mut cell = empty_list_as_cell!();
-
-                    loop {
-                        let indexing_code_ptr = match &indexing_lines[oip] {
-                            &IndexingLine::Indexing(IndexingInstruction::SwitchOnTerm(
-                                arg,
-                                v,
-                                c,
-                                l,
-                                s,
-                            )) => {
-                                cell = self.deref_register(arg);
-                                self.machine_st
-                                    .select_switch_on_term_index(cell, v, c, l, s)
-                            }
-                            IndexingLine::Indexing(IndexingInstruction::SwitchOnConstant(hm)) => {
-                                // let lit = self.machine_st.constant_to_literal(cell);
-                                hm.get(&cell).cloned().unwrap_or(IndexingCodePtr::Fail)
-                            }
-                            IndexingLine::Indexing(IndexingInstruction::SwitchOnStructure(hm)) => {
-                                self.machine_st.select_switch_on_structure_index(cell, hm)
-                            }
-                            _ => {
-                                offset += 1;
-                                break;
-                            }
+                &Instruction::IndexingCode { is_extensible, .. } => {
+                    if let Some(view) = IndexedClauseView::try_from_code(&mut self.code[offset..]) {
+                        match self.machine_st.switch_on_term(view, is_extensible) {
+                            SwitchOnTermResult::Fail => return false,
+                            _ => offset += 1,
                         };
-
-                        match indexing_code_ptr {
-                            IndexingCodePtr::External(_) | IndexingCodePtr::DynamicExternal(_) => {
-                                offset += 1;
-                                break;
-                            }
-                            IndexingCodePtr::Internal(i) => oip += i,
-                            IndexingCodePtr::Fail => return false,
-                        }
                     }
                 }
                 &Instruction::GetConstant(Level::Shallow, lit, RegType::Temp(t)) => {
@@ -660,8 +640,23 @@ impl Machine {
         true
     }
 
+    // a dynamic clause that is dead to the current call is never
+    // applicable. clauses of static predicates are always living.
+    #[inline]
+    fn clause_is_living(&self, p: usize) -> bool {
+        match &self.code[p] {
+            &Instruction::DynamicElse(birth, death, _)
+            | &Instruction::DynamicInternalElse(birth, death, _) => {
+                self.machine_st.is_living_dynamic_clause(birth, death)
+            }
+            _ => true,
+        }
+    }
+
     fn next_applicable_clause(&mut self, mut offset: usize) -> Option<usize> {
-        while !self.next_clause_applicable(self.machine_st.p + offset + 1) {
+        while !(self.clause_is_living(self.machine_st.p + offset)
+            && self.next_clause_applicable(self.machine_st.p + offset + 1))
+        {
             match &self.code[self.machine_st.p + offset] {
                 &Instruction::DefaultRetryMeElse(o)
                 | &Instruction::RetryMeElse(o)
@@ -679,58 +674,60 @@ impl Machine {
     fn next_inner_applicable_clause(&mut self) -> Option<u32> {
         let mut inner_offset = 1u32;
 
-        loop {
-            match &self.code[self.machine_st.p] {
-                Instruction::IndexingCode(indexing_lines) => {
-                    match &indexing_lines[self.machine_st.oip as usize] {
-                        IndexingLine::IndexedChoice(indexed_choice) => {
-                            match &indexed_choice[(self.machine_st.iip + inner_offset) as usize] {
-                                &IndexedChoiceInstruction::Retry(o)
-                                | &IndexedChoiceInstruction::DefaultRetry(o) => {
-                                    if self.next_clause_applicable(self.machine_st.p + o) {
-                                        return Some(inner_offset);
-                                    }
-
-                                    inner_offset += 1;
-                                }
-                                &IndexedChoiceInstruction::Trust(o)
-                                | &IndexedChoiceInstruction::DefaultTrust(o) => {
-                                    return if self.next_clause_applicable(self.machine_st.p + o) {
-                                        Some(inner_offset)
-                                    } else {
-                                        None
-                                    };
-                                }
-                                _ => unreachable!(),
+        while let Instruction::IndexingCode { code, .. } = &self.code[self.machine_st.p] {
+            match &code[self.machine_st.oip as usize] {
+                IndexingLine::StaticIndexedChoice(indexed_choice) => {
+                    match &indexed_choice.offsets[(self.machine_st.iip + inner_offset) as usize] {
+                        &StaticIndexedChoiceInstructionOffset::Retry(o)
+                        | &StaticIndexedChoiceInstructionOffset::DefaultRetry(o) => {
+                            if self.next_clause_applicable(self.machine_st.p + o) {
+                                return Some(inner_offset);
                             }
+
+                            inner_offset += 1;
                         }
-                        IndexingLine::DynamicIndexedChoice(indexed_choice) => {
-                            let idx = (self.machine_st.iip + inner_offset) as usize;
-                            let o = indexed_choice[idx];
-
-                            if idx + 1 == indexed_choice.len() {
-                                return if self.next_clause_applicable(self.machine_st.p + o) {
-                                    Some(inner_offset)
-                                } else {
-                                    None
-                                };
+                        &StaticIndexedChoiceInstructionOffset::Trust(o)
+                        | &StaticIndexedChoiceInstructionOffset::DefaultTrust(o) => {
+                            return if self.next_clause_applicable(self.machine_st.p + o) {
+                                Some(inner_offset)
                             } else {
-                                if self.next_clause_applicable(self.machine_st.p + o) {
-                                    return Some(inner_offset);
-                                }
-
-                                inner_offset += 1;
-                            }
+                                None
+                            };
                         }
                         _ => unreachable!(),
                     }
                 }
-                _ => unreachable!(),
+                IndexingLine::DynamicIndexedChoice(indexed_choice) => {
+                    let idx = (self.machine_st.iip + inner_offset) as usize;
+                    let o = indexed_choice.offsets[idx].offset();
+                    let is_last = idx + 1 == indexed_choice.offsets.len();
+
+                    // the clause's DynamicInternalElse precedes the
+                    // clause code at offset o.
+                    let is_applicable = self.clause_is_living(self.machine_st.p + o - 1)
+                        && self.next_clause_applicable(self.machine_st.p + o);
+
+                    if is_last {
+                        return if is_applicable {
+                            Some(inner_offset)
+                        } else {
+                            None
+                        };
+                    } else {
+                        if is_applicable {
+                            return Some(inner_offset);
+                        }
+
+                        inner_offset += 1;
+                    }
+                }
             }
         }
+
+        None
     }
 
-    #[inline(always)]
+    #[inline]
     pub(super) fn try_me_else(&mut self, offset: usize) -> Result<(), AllocError> {
         if let Some(offset) = self.next_applicable_clause(offset) {
             let n = self.machine_st.num_of_args;
@@ -764,7 +761,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(super) fn indexed_try(&mut self, offset: usize) -> Result<(), AllocError> {
         if let Some(iip_offset) = self.next_inner_applicable_clause() {
             let n = self.machine_st.num_of_args;
@@ -800,7 +797,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     fn retry_me_else(&mut self, offset: usize) {
         let b = self.machine_st.b;
         let or_frame = self.machine_st.stack.index_or_frame_mut(b);
@@ -815,33 +812,29 @@ impl Machine {
 
         self.unwind_trail(old_tr, curr_tr);
 
-        if let Some(offset) = self.next_applicable_clause(offset) {
-            let or_frame = self.machine_st.stack.index_or_frame_mut(b);
+        let or_frame = self.machine_st.stack.index_or_frame_mut(b);
 
-            self.machine_st.num_of_args = n;
-            self.machine_st.e = or_frame.prelude.e;
-            self.machine_st.cp = or_frame.prelude.cp;
+        self.machine_st.num_of_args = n;
+        self.machine_st.e = or_frame.prelude.e;
+        self.machine_st.cp = or_frame.prelude.cp;
 
-            or_frame.prelude.bp = self.machine_st.p + offset;
+        or_frame.prelude.bp = self.machine_st.p + offset;
 
-            let target_h = or_frame.prelude.h;
-            let attr_var_queue_len = or_frame.prelude.attr_var_queue_len;
+        let target_h = or_frame.prelude.h;
+        let attr_var_queue_len = or_frame.prelude.attr_var_queue_len;
 
-            self.machine_st.tr = or_frame.prelude.tr;
-            self.reset_attr_var_state(attr_var_queue_len);
+        self.machine_st.tr = or_frame.prelude.tr;
+        self.reset_attr_var_state(attr_var_queue_len);
 
-            self.machine_st.hb = target_h;
+        self.machine_st.hb = target_h;
 
-            self.machine_st.trail.truncate(self.machine_st.tr);
-            self.machine_st.heap.truncate(target_h);
+        self.machine_st.trail.truncate(self.machine_st.tr);
+        self.machine_st.heap.truncate(target_h);
 
-            self.machine_st.p += 1;
-        } else {
-            self.trust_me_epilogue();
-        }
+        self.machine_st.p += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn retry(&mut self, offset: usize) {
         let b = self.machine_st.b;
         let or_frame = self.machine_st.stack.index_or_frame_mut(b);
@@ -856,71 +849,45 @@ impl Machine {
 
         self.unwind_trail(old_tr, curr_tr);
 
-        if let Some(iip_offset) = self.next_inner_applicable_clause() {
-            let or_frame = self.machine_st.stack.index_or_frame_mut(b);
+        let or_frame = self.machine_st.stack.index_or_frame_mut(b);
 
-            self.machine_st.num_of_args = n;
-            self.machine_st.e = or_frame.prelude.e;
-            self.machine_st.cp = or_frame.prelude.cp;
+        self.machine_st.num_of_args = n;
+        self.machine_st.e = or_frame.prelude.e;
+        self.machine_st.cp = or_frame.prelude.cp;
 
-            or_frame.prelude.biip += iip_offset;
+        or_frame.prelude.biip += 1;
 
-            let target_h = or_frame.prelude.h;
-            let attr_var_queue_len = or_frame.prelude.attr_var_queue_len;
+        let target_h = or_frame.prelude.h;
+        let attr_var_queue_len = or_frame.prelude.attr_var_queue_len;
 
-            self.machine_st.tr = or_frame.prelude.tr;
-            self.machine_st.trail.truncate(self.machine_st.tr);
+        self.machine_st.tr = or_frame.prelude.tr;
+        self.machine_st.trail.truncate(self.machine_st.tr);
 
-            self.reset_attr_var_state(attr_var_queue_len);
+        self.reset_attr_var_state(attr_var_queue_len);
 
-            self.machine_st.hb = target_h;
-            self.machine_st.p += offset;
+        self.machine_st.hb = target_h;
+        self.machine_st.p += offset;
 
-            self.machine_st.heap.truncate(target_h);
-
-            // these registers don't need to be reset here and MUST
-            // NOT be (nor in indexed_try! trust_epilogue is an
-            // exception, see next paragraph)! oip could be reset
-            // without any adverse effects but iip is needed by
-            // get_clause_p to find the last executed clause/2 clause.
-
-            // trust_epilogue must reset these for the sake of
-            // subsequent predicates beginning with
-            // switch_to_term. get_clause_p copes by checking
-            // self.machine_st.b > self.machine.e: if true, it is safe
-            // to use self.machine_st.iip; if false, use the choice
-            // point left at the top of the stack by '$clause'
-            // (specifically its biip value).
-
-            // self.machine_st.oip = 0;
-            // self.machine_st.iip = 0;
-        } else {
-            self.trust_epilogue(offset);
-        }
+        self.machine_st.heap.truncate(target_h);
     }
 
-    #[inline(always)]
+    #[inline]
     fn trust(&mut self, offset: usize) {
         let b = self.machine_st.b;
         let or_frame = self.machine_st.stack.index_or_frame(b);
         let n = or_frame.prelude.num_cells;
 
-        let old_tr = or_frame.prelude.tr;
-        let curr_tr = self.machine_st.tr;
-
         for i in 0..n {
             self.machine_st.registers[i + 1] = or_frame[i];
         }
 
-        self.unwind_trail(old_tr, curr_tr);
-        self.trust_epilogue(offset);
-    }
+        let old_tr = or_frame.prelude.tr;
+        let curr_tr = self.machine_st.tr;
 
-    #[inline(always)]
-    fn trust_epilogue(&mut self, offset: usize) {
+        self.unwind_trail(old_tr, curr_tr);
+
         let b = self.machine_st.b;
         let or_frame = self.machine_st.stack.index_or_frame(b);
-        let n = or_frame.prelude.num_cells;
 
         self.machine_st.num_of_args = n;
         self.machine_st.e = or_frame.prelude.e;
@@ -945,7 +912,7 @@ impl Machine {
         self.machine_st.iip = 0;
     }
 
-    #[inline(always)]
+    #[inline]
     fn trust_me(&mut self) {
         let b = self.machine_st.b;
         let or_frame = self.machine_st.stack.index_or_frame(b);
@@ -958,17 +925,6 @@ impl Machine {
         let old_tr = or_frame.prelude.tr;
         let curr_tr = self.machine_st.tr;
 
-        self.unwind_trail(old_tr, curr_tr);
-
-        self.trust_me_epilogue();
-    }
-
-    #[inline(always)]
-    fn trust_me_epilogue(&mut self) {
-        let b = self.machine_st.b;
-        let or_frame = self.machine_st.stack.index_or_frame(b);
-        let n = or_frame.prelude.num_cells;
-
         self.machine_st.num_of_args = n;
         self.machine_st.e = or_frame.prelude.e;
         self.machine_st.cp = or_frame.prelude.cp;
@@ -979,6 +935,7 @@ impl Machine {
         self.machine_st.b = or_frame.prelude.b;
 
         self.reset_attr_var_state(or_frame.prelude.attr_var_queue_len);
+        self.unwind_trail(old_tr, curr_tr);
 
         self.machine_st.hb = target_h;
         self.machine_st.p += 1;
@@ -988,7 +945,7 @@ impl Machine {
         self.machine_st.heap.truncate(target_h);
     }
 
-    #[inline(always)]
+    #[inline]
     fn undefined_procedure(&mut self, name: Atom, arity: usize) -> CallResult {
         match self.machine_st.flags.unknown {
             Unknown::Error => Err(self.machine_st.throw_undefined_error(name, arity)),
@@ -1008,7 +965,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     fn try_call(&mut self, name: Atom, arity: usize, idx: IndexPtr) -> CallResult {
         let compiled_tl_index = idx.p() as usize;
 
@@ -1031,7 +988,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     fn try_execute(&mut self, name: Atom, arity: usize, idx: IndexPtr) -> CallResult {
         let compiled_tl_index = idx.p() as usize;
 
@@ -1052,7 +1009,7 @@ impl Machine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     fn call_clause(&mut self, module_name: Atom, key: PredicateKey) -> CallResult {
         let (name, arity) = key;
 
@@ -1084,7 +1041,7 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     fn execute_clause(&mut self, module_name: Atom, key: PredicateKey) -> CallResult {
         let (name, arity) = key;
 
@@ -1124,19 +1081,19 @@ impl Machine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     fn call_n(&mut self, module_name: Atom, arity: usize) -> CallResult {
         let key = self.machine_st.setup_call_n(arity)?;
         self.call_clause(module_name, key)
     }
 
-    #[inline(always)]
+    #[inline]
     fn execute_n(&mut self, module_name: Atom, arity: usize) -> CallResult {
         let key = self.machine_st.setup_call_n(arity)?;
         self.execute_clause(module_name, key)
     }
 
-    #[inline(always)]
+    #[inline]
     fn run_cleaners(&mut self) -> bool {
         static CLEANER_INIT: OnceLock<(usize, usize)> = OnceLock::new();
 
@@ -1170,22 +1127,22 @@ impl Machine {
             (r_c_w_h, r_c_wo_h)
         });
 
-        if let Some(&(_, b_cutoff, prev_block)) = self.machine_st.cont_pts.last() {
-            if self.machine_st.b < b_cutoff {
-                let (idx, arity) = if self.machine_st.effective_block() > prev_block {
-                    (r_c_w_h, 0)
-                } else {
-                    self.machine_st.registers[1] = fixnum_as_cell!(
-                        /* FIXME this is not safe */
-                        unsafe { Fixnum::build_with_unchecked(b_cutoff as i64) }
-                    );
+        if let Some(&(_, b_cutoff, prev_block)) = self.machine_st.cont_pts.last()
+            && self.machine_st.b < b_cutoff
+        {
+            let (idx, arity) = if self.machine_st.effective_block() > prev_block {
+                (r_c_w_h, 0)
+            } else {
+                self.machine_st.registers[1] = fixnum_as_cell!(
+                    /* FIXME this is not safe */
+                    unsafe { Fixnum::build_with_unchecked(b_cutoff as i64) }
+                );
 
-                    (r_c_wo_h, 1)
-                };
+                (r_c_wo_h, 1)
+            };
 
-                self.machine_st.call_at_index(arity, idx);
-                return true;
-            }
+            self.machine_st.call_at_index(arity, idx);
+            return true;
         }
 
         false
@@ -1232,7 +1189,7 @@ impl Machine {
                     let key = Atom::from(h as u64);
 
                     match self.indices.global_variables.get_mut(&key) {
-                        Some((_, ref mut loc)) => *loc = None,
+                        Some((_, loc)) => *loc = None,
                         None => unreachable!(),
                     }
                 }
@@ -1241,7 +1198,7 @@ impl Machine {
                     let value_cell = HeapCellValue::from(u64::from(self.machine_st.trail[i + 1]));
 
                     match self.indices.global_variables.get_mut(&key) {
-                        Some((_, ref mut loc)) => *loc = Some(value_cell),
+                        Some((_, loc)) => *loc = Some(value_cell),
                         None => unreachable!(),
                     }
                 }

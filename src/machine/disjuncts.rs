@@ -15,6 +15,7 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::hash::Hash;
 use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct VarInfo {
@@ -55,14 +56,14 @@ pub struct BranchMap(BranchMapInt);
 impl Deref for BranchMap {
     type Target = BranchMapInt;
 
-    #[inline(always)]
+    #[inline]
     fn deref(&self) -> &BranchMapInt {
         &self.0
     }
 }
 
 impl DerefMut for BranchMap {
-    #[inline(always)]
+    #[inline]
     fn deref_mut(&mut self) -> &mut BranchMapInt {
         &mut self.0
     }
@@ -163,8 +164,12 @@ fn merge_branch_seq(branches: impl Iterator<Item = BranchInfo>) -> BranchInfo {
         branch_info.chunks.append(&mut branch.chunks);
     }
 
-    branch_info.branch_num.delta = branch_info.branch_num.delta * Integer::from(2);
-    branch_info.branch_num.branch_num -= &branch_info.branch_num.delta;
+    let new_delta = branch_info.branch_num.delta.clone() * Integer::from(2);
+
+    branch_info.branch_num = BranchNumber(Arc::new(BranchNumberInner {
+        branch_num: branch_info.branch_num.branch_num.clone() - &new_delta,
+        delta: new_delta,
+    }));
 
     branch_info
 }
@@ -544,7 +549,7 @@ impl VariableClassifier {
 
                             let first_branch_num = self.current_branch_num.split();
                             let branches: Vec<_> = std::iter::once(head)
-                                .chain(unfold_by_str(tail, atom!(";")).into_iter())
+                                .chain(unfold_by_str(tail, atom!(";")))
                                 .collect();
 
                             let mut branch_numbers = vec![first_branch_num];
@@ -566,7 +571,7 @@ impl VariableClassifier {
                                 self.current_branch_num.halve_delta(),
                             ));
 
-                            let iter = branches.into_iter().zip(branch_numbers.into_iter());
+                            let iter = branches.into_iter().zip(branch_numbers);
                             let final_disjunct_loc = state_stack.len();
 
                             for (term, branch_num) in iter.rev() {

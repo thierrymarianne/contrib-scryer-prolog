@@ -1,8 +1,12 @@
-use crate::arena::*;
+use crate::arena::alloc::*;
+use crate::arena::read_line::*;
+use crate::arena::stream_layout::*;
 use crate::atom_table::*;
 use crate::forms::*;
 use crate::heap_iter::*;
 use crate::heap_print::*;
+use crate::instructions::Death;
+use crate::machine::Machine;
 use crate::machine::attributed_variables::*;
 use crate::machine::copier::*;
 use crate::machine::heap::AllocError;
@@ -10,15 +14,13 @@ use crate::machine::heap::*;
 use crate::machine::machine_errors::*;
 use crate::machine::machine_indices::*;
 use crate::machine::stack::*;
-use crate::machine::streams::*;
-use crate::machine::Machine;
 use crate::parser::ast::*;
 use crate::read::TermWriteResult;
 use crate::types::*;
 
-use crate::parser::dashu::Integer;
-
+use fxhash::FxBuildHasher;
 use indexmap::IndexMap;
+use indexmap::IndexSet;
 
 use std::convert::TryFrom;
 use std::fmt;
@@ -57,11 +59,68 @@ pub enum OnEOF {
     Return,
     Continue,
 }
+pub(crate) trait OccursCheckImpl {
+    fn flag_value(&self) -> Atom;
+    fn unify(&self, state: &mut MachineState);
+    fn bind(&self, state: &mut MachineState, r: Ref, h: HeapCellValue);
+}
+
+/// Not subject to occurs-check
+pub(crate) struct Nsto;
+
+impl OccursCheckImpl for Nsto {
+    fn flag_value(&self) -> Atom {
+        atom!("false")
+    }
+
+    fn unify(&self, state: &mut MachineState) {
+        state.unify();
+    }
+
+    fn bind(&self, state: &mut MachineState, r: Ref, h: HeapCellValue) {
+        state.bind(r, h);
+    }
+}
+
+/// Subject to occurs-check
+pub(crate) struct Sto;
+
+impl OccursCheckImpl for Sto {
+    fn flag_value(&self) -> Atom {
+        atom!("true")
+    }
+
+    fn unify(&self, state: &mut MachineState) {
+        state.unify_with_occurs_check();
+    }
+
+    fn bind(&self, state: &mut MachineState, r: Ref, h: HeapCellValue) {
+        state.bind_with_occurs_check_wrapper(r, h);
+    }
+}
+
+/// Subject to occurs-check -> error
+pub(crate) struct StoError;
+
+impl OccursCheckImpl for StoError {
+    fn flag_value(&self) -> Atom {
+        atom!("error")
+    }
+
+    fn unify(&self, state: &mut MachineState) {
+        state.unify_with_occurs_check_with_error();
+    }
+
+    fn bind(&self, state: &mut MachineState, r: Ref, h: HeapCellValue) {
+        state.bind_with_occurs_check_with_error_wrapper(r, h);
+    }
+}
 
 pub struct MachineState {
     pub atom_tbl: Arc<AtomTable>,
     pub arena: Arena,
-    pub(super) pdl: Vec<HeapCellValue>,
+    pub(super) pdl: Vec<(HeapCellValue, HeapCellValue)>,
+    pub(super) unify_tabu_list: IndexSet<(HeapCellValue, HeapCellValue), FxBuildHasher>,
     pub(super) s: HeapPtr,
     pub(super) s_offset: usize,
     pub(super) p: usize,
@@ -94,8 +153,7 @@ pub struct MachineState {
     pub(crate) cc: usize,
     pub(crate) global_clock: usize,
     pub(crate) dynamic_mode: FirstOrNext,
-    pub(crate) unify_fn: fn(&mut MachineState),
-    pub(crate) bind_fn: fn(&mut MachineState, Ref, HeapCellValue),
+    pub(crate) occurs_check: &'static dyn OccursCheckImpl,
     pub(crate) run_cleaners_fn: fn(&mut Machine) -> bool,
 }
 
@@ -129,28 +187,8 @@ impl fmt::Debug for MachineState {
             .field("cc", &self.cc)
             .field("global_clock", &self.global_clock)
             .field("dynamic_mode", &self.dynamic_mode)
-            .field(
-                "unify_fn",
-                if self.unify_fn as usize == MachineState::unify as usize {
-                    &"MachineState::unify"
-                } else if self.unify_fn as usize == MachineState::unify_with_occurs_check as usize {
-                    &"MachineState::unify_with_occurs_check"
-                } else {
-                    &"MachineState::unify_with_occurs_check_with_error"
-                },
-            )
-            .field(
-                "bind_fn",
-                if self.bind_fn as usize == MachineState::bind as usize {
-                    &"MachineState::bind"
-                } else if self.bind_fn as usize
-                    == MachineState::bind_with_occurs_check_wrapper as usize
-                {
-                    &"MachineState::bind_with_occurs_check"
-                } else {
-                    &"MachineState::bind_with_occurs_check_with_error_wrapper"
-                },
-            )
+            .field("unify_fn", &&*self.occurs_check.flag_value().as_str())
+            .field("bind_fn", &&*self.occurs_check.flag_value().as_str())
             .finish()
     }
 }
@@ -158,7 +196,7 @@ impl fmt::Debug for MachineState {
 impl Index<RegType> for MachineState {
     type Output = HeapCellValue;
 
-    #[inline(always)]
+    #[inline]
     fn index(&self, reg: RegType) -> &Self::Output {
         match reg {
             RegType::Temp(temp) => &self.registers[temp],
@@ -171,7 +209,7 @@ impl Index<RegType> for MachineState {
 }
 
 impl IndexMut<RegType> for MachineState {
-    #[inline(always)]
+    #[inline]
     fn index_mut(&mut self, reg: RegType) -> &mut Self::Output {
         match reg {
             RegType::Temp(temp) => &mut self.registers[temp],
@@ -301,61 +339,61 @@ impl<'a> CopyTerm<'a> {
 impl<'a> Index<usize> for CopyTerm<'a> {
     type Output = HeapCellValue;
 
-    #[inline(always)]
+    #[inline]
     fn index(&self, index: usize) -> &Self::Output {
         &self.state.heap[index]
     }
 }
 
 impl<'a> IndexMut<usize> for CopyTerm<'a> {
-    #[inline(always)]
+    #[inline]
     fn index_mut(&mut self, index: usize) -> &mut Self::Output {
         &mut self.state.heap[index]
     }
 }
 
 impl<'a> CopierTarget for CopyTerm<'a> {
-    #[inline(always)]
+    #[inline]
     fn store(&self, value: HeapCellValue) -> HeapCellValue {
         self.state.store(value)
     }
 
-    #[inline(always)]
+    #[inline]
     fn deref(&self, value: HeapCellValue) -> HeapCellValue {
         self.state.deref(value)
     }
 
-    #[inline(always)]
+    #[inline]
     fn push_attr_var_queue(&mut self, attr_var_loc: usize) {
         self.state.attr_var_init.attr_var_queue.push(attr_var_loc);
     }
 
-    #[inline(always)]
+    #[inline]
     fn stack(&mut self) -> &mut Stack {
         &mut self.state.stack
     }
 
-    #[inline(always)]
+    #[inline]
     fn threshold(&self) -> usize {
         self.state.heap.cell_len()
     }
 
-    #[inline(always)]
+    #[inline]
     fn as_slice_from<'b>(&'b self, from: usize) -> Box<dyn Iterator<Item = u8> + 'b> {
         Box::new(self.state.heap.as_slice()[from..].iter().cloned())
     }
 
-    #[inline(always)]
+    #[inline]
     fn copy_pstr_to_threshold(&mut self, pstr_loc: usize) -> Result<usize, AllocError> {
         self.state.heap.copy_pstr_within(pstr_loc)
     }
 
-    #[inline(always)]
+    #[inline]
     fn reserve(&mut self, num_cells: usize) -> Result<HeapWriter<'_>, AllocError> {
         self.state.heap.reserve(num_cells)
     }
 
-    #[inline(always)]
+    #[inline]
     fn copy_slice_to_end(&mut self, bounds: Range<usize>) -> Result<(), AllocError> {
         self.state.heap.copy_slice_to_end(bounds)
     }
@@ -414,7 +452,7 @@ impl<'a> CopierTarget for CopyBallTerm<'a> {
         self.heap.cell_len() + self.stub.cell_len()
     }
 
-    #[inline(always)]
+    #[inline]
     fn push_attr_var_queue(&mut self, attr_var_loc: usize) {
         self.attr_var_queue.push(attr_var_loc);
     }
@@ -496,6 +534,14 @@ impl<'a> CopierTarget for CopyBallTerm<'a> {
 }
 
 impl MachineState {
+    // a dynamic clause is visible to a call iff it was born before
+    // and dies no earlier than the call's clock, self.cc. this is
+    // the logical update view.
+    #[inline]
+    pub(crate) fn is_living_dynamic_clause(&self, birth: usize, death: Death) -> bool {
+        birth < self.cc && Death::Finite(self.cc) <= death
+    }
+
     pub(crate) fn backtrack(&mut self) {
         let b = self.b;
         let or_frame = self.stack.index_or_frame(b);
@@ -507,6 +553,7 @@ impl MachineState {
         self.iip = or_frame.prelude.biip;
 
         self.pdl.clear();
+
         self.fail = false;
     }
 
@@ -515,12 +562,12 @@ impl MachineState {
             return true;
         }
 
-        self.cwil.global_count += 1;
+        self.cwil.global_count = self.cwil.global_count.strict_add(1);
 
-        if let Some(&(ref limit, block)) = self.cwil.limits.last() {
-            if self.cwil.local_count == *limit {
+        if let Some((limit, block)) = self.cwil.limits.last() {
+            if &self.cwil.local_count == limit {
                 self.cwil.inference_limit_exceeded = true;
-                self.block = block;
+                self.block = *block;
                 self.unwind_stack();
 
                 return false;
@@ -544,23 +591,21 @@ impl MachineState {
 
             read_heap_cell!(addr,
                 (HeapCellValueTag::Atom, (name, arity)) => {
-                    if arity == 0 {
-                        if let Some(c) = name.as_char() {
+                    if arity == 0
+                        && let Some(c) = name.as_char() {
                             chars.push(c);
                             continue;
                         }
-                    }
                 }
                 (HeapCellValueTag::Str, s) => {
                     let (name, arity) = cell_as_atom_cell!(self.heap[s])
                         .get_name_and_arity();
 
-                    if arity == 0 {
-                        if let Some(c) = name.as_char() {
+                    if arity == 0
+                        && let Some(c) = name.as_char() {
                             chars.push(c);
                             continue;
                         }
-                    }
                 }
                 _ => {
                 }
@@ -579,7 +624,7 @@ impl MachineState {
         self.error_form(err, stub)
     }
 
-    #[inline(always)]
+    #[inline]
     pub(super) fn call_at_index(&mut self, arity: usize, p: usize) {
         self.cp = self.p + 1;
         self.p = p;
@@ -589,7 +634,7 @@ impl MachineState {
         self.b0 = self.b;
     }
 
-    #[inline(always)]
+    #[inline]
     pub(super) fn execute_at_index(&mut self, arity: usize, p: usize) {
         self.p = p;
         self.oip = 0;
@@ -598,7 +643,7 @@ impl MachineState {
         self.b0 = self.b;
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn neck_cut(&mut self) {
         let b = self.b;
         let b0 = self.b0;
@@ -617,7 +662,7 @@ impl MachineState {
         mut var_list: Vec<(VarKey, HeapCellValue, usize)>,
         singleton_heap_list: HeapCellValue,
     ) -> CallResult {
-        var_list.sort_by(|(_, _, idx_1), (_, _, idx_2)| idx_1.cmp(idx_2));
+        var_list.sort_by_key(|(_, _, idx_1)| *idx_1);
 
         let singleton_addr = self.registers[3];
         unify_fn!(*self, singleton_heap_list, singleton_addr);
@@ -715,10 +760,10 @@ impl MachineState {
         let mut var_list = Vec::with_capacity(singleton_var_set.len());
 
         for (var_name, addr) in term_write_result.var_dict {
-            if let Some(var) = addr.as_var() {
-                if let Some(idx) = singleton_var_set.get_index_of(&var) {
-                    var_list.push((var_name, addr, idx));
-                }
+            if let Some(var) = addr.as_var()
+                && let Some(idx) = singleton_var_set.get_index_of(&var)
+            {
+                var_list.push((var_name, addr, idx));
             }
         }
 
@@ -731,7 +776,7 @@ impl MachineState {
     ) -> Result<OnEOF, MachineStub> {
         self.eof_action(self.registers[2], stream, atom!("read_term"), 3)?;
 
-        if stream.options().eof_action() == EOFAction::Reset && !self.fail {
+        if stream.options.eof_action() == EOFAction::Reset && !self.fail {
             return Ok(OnEOF::Continue);
         }
 
@@ -745,61 +790,37 @@ impl MachineState {
         stream: Stream,
         indices: &mut IndexStore,
     ) -> CallResult {
-        match stream {
-            #[cfg(feature = "http")]
-            Stream::HttpRead(_) => self.read_term(
-                stream,
-                indices,
-                MachineState::read_term_from_user_input_eof_handler,
-            ),
-            #[cfg(feature = "tls")]
-            Stream::NamedTls(_) => self.read_term(
-                stream,
-                indices,
-                MachineState::read_term_from_user_input_eof_handler,
-            ),
-            Stream::Readline(ptr) => {
-                let readline = unsafe { ptr.as_ptr().as_mut() }.unwrap();
-                readline.set_atoms_for_completion(&self.atom_tbl);
-                self.read_term(
-                    stream,
-                    indices,
-                    MachineState::read_term_from_user_input_eof_handler,
-                )
-            }
-            Stream::Byte(_)
-            | Stream::InputChannel(_)
-            | Stream::InputFile(_)
-            | Stream::NamedTcp(_)
-            | Stream::Null(_)
-            | Stream::PipeReader(_)
-            | Stream::StaticString(_) => self.read_term(
-                stream,
-                indices,
-                MachineState::read_term_from_user_input_eof_handler,
-            ),
-            _ => {
-                let stub = functor_stub(atom!("read_term_from_user_input"), 3);
-                let err = self.permission_error(
-                    Permission::InputStream,
-                    atom!("stream"),
-                    atom_as_cell!(atom!("user_input")),
-                );
+        if !stream.is_input_stream() {
+            let stub = functor_stub(atom!("read_term_from_user_input"), 3);
+            let err = self.permission_error(
+                Permission::InputStream,
+                atom!("stream"),
+                atom_as_cell!(atom!("user_input")),
+            );
 
-                Err(self.error_form(err, stub))
-            }
+            return Err(self.error_form(err, stub));
         }
+
+        if let Some(mut readline_stream) = stream.as_typed_stream::<ReadlineStream>() {
+            readline_stream.set_atoms_for_completion(&self.atom_tbl);
+        }
+
+        self.read_term(
+            stream,
+            indices,
+            MachineState::read_term_from_user_input_eof_handler,
+        )
     }
 
     pub fn read_term_eof_handler(&mut self, mut stream: Stream) -> Result<OnEOF, MachineStub> {
         if stream.at_end_of_stream() {
             unify!(self, self.registers[2], atom_as_cell!(atom!("end_of_file")));
-            stream.set_past_end_of_stream(true);
+            stream.past_end_of_stream = true;
             return Ok(OnEOF::Return);
-        } else if stream.past_end_of_stream() {
+        } else if stream.past_end_of_stream {
             self.eof_action(self.registers[2], stream, atom!("read_term"), 3)?;
 
-            if stream.options().eof_action() == EOFAction::Reset && !self.fail {
+            if stream.options.eof_action() == EOFAction::Reset && !self.fail {
                 return Ok(OnEOF::Continue);
             }
         }
@@ -821,7 +842,7 @@ impl MachineState {
             3,
         )?;
 
-        if stream.past_end_of_stream() {
+        if stream.past_end_of_stream {
             return Ok(());
         }
 
@@ -1036,7 +1057,7 @@ impl MachineState {
         (name, usize::try_from(arity.get_num()).unwrap())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(super) fn cut_body(&mut self, value: HeapCellValue) {
         let b = self.b;
 
@@ -1054,7 +1075,7 @@ impl MachineState {
         );
     }
 
-    #[inline(always)]
+    #[inline]
     pub(super) fn cut_prev_body(&mut self, value: HeapCellValue) {
         let b = self.b;
 
@@ -1077,52 +1098,52 @@ impl MachineState {
 #[allow(clippy::upper_case_acronyms)]
 #[derive(Debug)]
 pub(crate) struct CWIL {
-    local_count: Integer,
-    pub(crate) global_count: Integer,
-    limits: Vec<(Integer, usize)>,
+    local_count: u128,
+    pub(crate) global_count: u128,
+    limits: Vec<(u128, usize)>,
     pub(crate) inference_limit_exceeded: bool,
 }
 
 impl CWIL {
     pub(crate) fn new() -> Self {
         CWIL {
-            local_count: Integer::from(0),
-            global_count: Integer::from(0),
+            local_count: 0,
+            global_count: 0,
             limits: vec![],
             inference_limit_exceeded: false,
         }
     }
 
-    pub(crate) fn add_limit(&mut self, mut limit: Integer, block: usize) -> &Integer {
-        limit += &self.local_count;
+    pub(crate) fn add_limit(&mut self, mut limit: u128, block: usize) -> u128 {
+        limit = limit.strict_add(self.local_count);
 
         match self.limits.last() {
-            Some((ref inner_limit, _)) if *inner_limit <= limit => {}
+            Some((inner_limit, _)) if *inner_limit <= limit => {}
             _ => self.limits.push((limit, block)),
         }
 
-        &self.local_count
+        self.local_count
     }
 
-    #[inline(always)]
-    pub(crate) fn remove_limit(&mut self, block: usize) -> &Integer {
-        if let Some((_, bl)) = self.limits.last() {
-            if bl == &block {
-                self.limits.pop();
-            }
+    #[inline]
+    pub(crate) fn remove_limit(&mut self, block: usize) -> u128 {
+        if let Some((_, bl)) = self.limits.last()
+            && bl == &block
+        {
+            self.limits.pop();
         }
 
-        &self.local_count
+        self.local_count
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn reset(&mut self) {
-        self.local_count = Integer::from(0);
+        self.local_count = 0;
         self.limits.clear();
         self.inference_limit_exceeded = false;
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         self.limits.is_empty()
     }

@@ -1,6 +1,3 @@
-#![allow(clippy::new_without_default)] // annotating structs annotated with #[bitfield] doesn't work
-#![allow(unused_parens)] // see mthom/scryer-prolog#3092 and rust-lang/rust#147126
-
 use crate::machine::heap::AllocError;
 use crate::parser::ast::MAX_ARITY;
 use crate::raw_block::*;
@@ -17,13 +14,14 @@ use std::sync::Mutex;
 use std::sync::RwLock;
 use std::sync::Weak;
 
+use arcu::Rcu;
 use arcu::atomic::Arcu;
 use arcu::epoch_counters::GlobalEpochCounterPool;
 use arcu::rcu_ref::RcuRef;
-use arcu::Rcu;
+use bstr::ByteSlice;
 use indexmap::IndexSet;
 
-use scryer_modular_bitfield::prelude::*;
+use modular_bitfield::prelude::*;
 
 #[bitfield]
 #[repr(u64)]
@@ -41,17 +39,17 @@ pub struct AtomCell {
     tag: B5,
 }
 
-const INLINED_ATOM_MAX_LEN: usize = 6;
+pub const MAX_INLINED_ATOM_LEN: usize = 6;
 
-const_assert!(INLINED_ATOM_MAX_LEN < mem::size_of::<AtomCell>());
+const_assert!(MAX_INLINED_ATOM_LEN < mem::size_of::<AtomCell>());
 const_assert!(mem::size_of::<AtomCell>() == 8);
 
-const_assert!(INLINED_ATOM_MAX_LEN < mem::size_of::<Atom>());
+const_assert!(MAX_INLINED_ATOM_LEN < mem::size_of::<Atom>());
 const_assert!(mem::size_of::<Atom>() == 8);
 
 impl AtomCell {
     #[inline]
-    fn new_static(index: u64) -> Self {
+    fn from_static(index: u64) -> Self {
         // upper 23 bits of index must be 0
         debug_assert_eq!(index & !((1 << 49) - 1), 0);
         AtomCell::new()
@@ -64,31 +62,15 @@ impl AtomCell {
     }
 
     #[inline]
-    fn new_inlined(string: &str, arity: u8) -> Self {
-        debug_assert!(string.len() <= INLINED_ATOM_MAX_LEN);
+    fn from_graphemes_inlined(c: &str) -> Self {
+        debug_assert!(c.len() <= MAX_INLINED_ATOM_LEN);
 
-        let mut string_buf: [u8; 8] = [0u8; 8];
-        string_buf[..string.len()].copy_from_slice(string.as_bytes());
-        let encoding = u64::from_le_bytes(string_buf);
-
-        AtomCell::new()
-            .with_name(encoding)
-            .with_arity(arity)
-            .with_m(false)
-            .with_f(false)
-            .with_is_inlined(true)
-            .with_tag(HeapCellValueTag::Atom as u8)
-    }
-
-    #[inline]
-    pub fn new_char_inlined(c: char) -> Self {
-        if c == '\u{0}' {
-            return Self::new_static(NULL_ATOM.flat_index());
+        if c == "\u{0}" {
+            return Self::from_static(NULL_ATOM.flat_index());
         }
 
         let mut char_buf = [0u8; 8];
-        c.encode_utf8(&mut char_buf);
-
+        char_buf[..c.len()].copy_from_slice(c.as_bytes());
         let encoding = u64::from_le_bytes(char_buf);
 
         AtomCell::new()
@@ -113,6 +95,25 @@ impl AtomCell {
             .with_tag(HeapCellValueTag::Atom as u8)
     }
 
+    pub fn from_codepoint(c: char) -> Self {
+        if c == '\u{0}' {
+            return Self::from_static(NULL_ATOM.flat_index());
+        }
+
+        let mut char_buf = [0u8; 8];
+        c.encode_utf8(&mut char_buf);
+
+        let encoding = u64::from_le_bytes(char_buf);
+
+        AtomCell::new()
+            .with_name(encoding)
+            .with_arity(0u8)
+            .with_m(false)
+            .with_f(false)
+            .with_is_inlined(true)
+            .with_tag(HeapCellValueTag::Atom as u8)
+    }
+
     #[inline]
     pub fn get_name(self) -> Atom {
         Atom {
@@ -131,7 +132,7 @@ impl AtomCell {
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Atom {
     pub index: u64,
 }
@@ -150,12 +151,6 @@ impl<'a> From<&'a Atom> for Atom {
     }
 }
 
-impl indexmap::Equivalent<Atom> for str {
-    fn equivalent(&self, key: &Atom) -> bool {
-        &*key.as_str() == self
-    }
-}
-
 impl PartialEq<str> for Atom {
     fn eq(&self, other: &str) -> bool {
         self.as_str().deref() == other
@@ -168,16 +163,47 @@ impl PartialEq<&str> for Atom {
     }
 }
 
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct AtomHashByStr(Atom);
+
+impl Deref for AtomHashByStr {
+    type Target = Atom;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl From<Atom> for AtomHashByStr {
+    fn from(value: Atom) -> Self {
+        Self(value)
+    }
+}
+
+impl indexmap::Equivalent<AtomHashByStr> for str {
+    fn equivalent(&self, key: &AtomHashByStr) -> bool {
+        &*key.0.as_str() == self
+    }
+}
+
+impl Hash for AtomHashByStr {
+    #[inline]
+    fn hash<H: Hasher>(&self, hasher: &mut H) {
+        self.as_str().hash(hasher)
+    }
+}
+
 const ATOM_TABLE_INIT_SIZE: usize = 1 << 16;
 const ATOM_TABLE_ALIGN: usize = 8;
 
-#[inline(always)]
+#[inline]
 fn global_atom_table() -> &'static RwLock<Weak<AtomTable>> {
     static GLOBAL_ATOM_TABLE: RwLock<Weak<AtomTable>> = RwLock::new(Weak::new());
     &GLOBAL_ATOM_TABLE
 }
 
-#[inline(always)]
+#[inline]
 fn arc_atom_table() -> Option<Arc<AtomTable>> {
     global_atom_table().read().unwrap().upgrade()
 }
@@ -216,25 +242,18 @@ impl AtomHeader {
     }
 }
 
-impl Hash for Atom {
-    #[inline]
-    fn hash<H: Hasher>(&self, hasher: &mut H) {
-        self.as_str().hash(hasher)
-    }
-}
-
 pub enum AtomString<'a> {
     Static(&'a str),
     Inlined([u8; 8]),
     Dynamic(AtomTableRef<str>),
 }
 
-#[inline(always)]
+#[inline]
 fn inlined_to_str(bytes: &[u8; 8]) -> &str {
     let slice_len = bytes
         .iter()
         .position(|&b| b == 0u8)
-        .unwrap_or(INLINED_ATOM_MAX_LEN);
+        .unwrap_or(MAX_INLINED_ATOM_LEN);
 
     unsafe { str::from_utf8_unchecked(&bytes[..slice_len]) }
 }
@@ -275,11 +294,6 @@ impl rustyline::completion::Candidate for AtomString<'_> {
 
 impl Atom {
     #[inline]
-    fn new_inlined(string: &str) -> Self {
-        AtomCell::new_inlined(string, 0).get_name()
-    }
-
-    #[inline(always)]
     fn is_static(self) -> bool {
         if self.is_inlined() {
             true
@@ -293,12 +307,12 @@ impl Atom {
         self.index >> 1
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn is_inlined(self) -> bool {
         self.index & 1 == 1
     }
 
-    #[inline(always)]
+    #[inline]
     fn as_ptr(self) -> Option<AtomTableRef<AtomData>> {
         if self.is_static() {
             None
@@ -309,8 +323,7 @@ impl Atom {
             AtomTableRef::try_map(atom_table.inner.read(), |buf| unsafe {
                 let ptr = buf
                     .block
-                    .base
-                    .add(self.flat_index() as usize - STRINGS.len());
+                    .get_unchecked(self.flat_index() as usize - STRINGS.len());
                 // TODO use std::ptr::from_raw_parts instead when feature ptr_metadata is stable rust-lang/rust#81513
                 let atom_data = &*(std::ptr::slice_from_raw_parts(ptr, 0) as *const AtomData);
                 let len = atom_data.header.len();
@@ -319,12 +332,12 @@ impl Atom {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn from(index: u64) -> Self {
         Self { index }
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn len(self) -> usize {
         if let Some(s) = self.inlined_str() {
             s.len()
@@ -339,20 +352,6 @@ impl Atom {
 
     pub fn is_empty(self) -> bool {
         self.len() == 0
-    }
-
-    pub fn as_char(self) -> Option<char> {
-        let s = self.as_str();
-        let mut it = s.chars();
-
-        let c1 = it.next();
-        let c2 = it.next();
-
-        if c2.is_none() {
-            c1
-        } else {
-            None
-        }
     }
 
     #[inline]
@@ -389,12 +388,34 @@ impl Atom {
 
         AtomTable::build_with(atom_tbl, sub_str)
     }
+
+    pub fn as_char(self) -> Option<char> {
+        let self_str = self.as_str();
+        let mut g_iter = self_str.as_bytes().graphemes();
+
+        let g1 = g_iter.next();
+        let g2 = g_iter.next();
+
+        if let Some(g1) = g1
+            && let None = g2
+            && let Some(c1) = g1.chars().next()
+        {
+            // an atom of one grapheme is still technically a "char"
+            // whose code is the first codepoint, which is a Prolog
+            // char.
+            Some(c1)
+        } else {
+            None
+        }
+    }
 }
 
 unsafe fn write_to_ptr(string: &str, ptr: *mut u8) {
-    ptr::write(ptr as *mut _, AtomHeader::build_with(string.len() as u64));
-    let str_ptr = ptr.add(mem::size_of::<AtomHeader>());
-    ptr::copy_nonoverlapping(string.as_ptr(), str_ptr, string.len());
+    unsafe {
+        ptr::write(ptr as *mut _, AtomHeader::build_with(string.len() as u64));
+        let str_ptr = ptr.add(mem::size_of::<AtomHeader>());
+        ptr::copy_nonoverlapping(string.as_ptr(), str_ptr, string.len());
+    }
 }
 
 impl PartialOrd for Atom {
@@ -414,7 +435,7 @@ impl Ord for Atom {
 #[derive(Debug)]
 pub struct InnerAtomTable {
     block: RawBlock<AtomTable>,
-    pub table: Arcu<IndexSet<Atom>, GlobalEpochCounterPool>,
+    pub table: Arcu<IndexSet<AtomHashByStr>, GlobalEpochCounterPool>,
 }
 
 #[derive(Debug)]
@@ -427,12 +448,12 @@ pub struct AtomTable {
 pub type AtomTableRef<M> = arcu::rcu_ref::RcuRef<InnerAtomTable, M>;
 
 impl InnerAtomTable {
-    #[inline(always)]
+    #[inline]
     fn lookup_str(self: &InnerAtomTable, string: &str) -> Option<Atom> {
         STATIC_ATOMS_MAP
             .get(string)
             .cloned()
-            .or_else(|| self.table.read().get(string).cloned())
+            .or_else(|| self.table.read().get(string).map(|ahbs| &**ahbs).cloned())
     }
 }
 
@@ -470,13 +491,13 @@ impl AtomTable {
         global_atom_table().read().unwrap().upgrade().unwrap()
     }
 
-    pub fn active_table(&self) -> RcuRef<IndexSet<Atom>, IndexSet<Atom>> {
+    pub fn active_table(&self) -> RcuRef<IndexSet<AtomHashByStr>, IndexSet<AtomHashByStr>> {
         self.inner.read().table.read()
     }
 
     pub fn build_with(atom_table: &AtomTable, string: &str) -> Atom {
-        if !string.is_empty() && string.len() <= INLINED_ATOM_MAX_LEN && !string.contains('\u{0}') {
-            return Atom::new_inlined(string);
+        if !string.is_empty() && string.len() <= MAX_INLINED_ATOM_LEN && !string.contains('\u{0}') {
+            return AtomCell::from_graphemes_inlined(string).get_name();
         }
 
         loop {
@@ -523,12 +544,13 @@ impl AtomTable {
                     }
                 };
 
-                let ptr_base = block_epoch.block.base.addr();
+                // SAFETY: `len_ptr` was obtained from `block_epoch.block.alloc()`
+                let len_offset = block_epoch.block.get_offset(len_ptr);
 
                 write_to_ptr(string, len_ptr);
 
                 let atom = AtomCell::new()
-                    .with_name((STRINGS.len() + len_ptr.addr() - ptr_base) as u64)
+                    .with_name((STRINGS.len() + len_offset) as u64)
                     .with_arity(0)
                     .with_f(false)
                     .with_m(false)
@@ -537,7 +559,7 @@ impl AtomTable {
                     .get_name();
 
                 let mut table = table_epoch.clone();
-                table.insert(atom);
+                table.insert(atom.into());
                 block_epoch.table.replace(table);
 
                 // explicit drop to ensure we don't accidentally drop it early

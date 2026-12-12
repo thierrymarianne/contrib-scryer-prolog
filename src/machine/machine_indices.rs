@@ -1,21 +1,17 @@
-#![allow(clippy::new_without_default)] // annotating structs annotated with #[bitfield] doesn't work
-#![allow(unused_parens)] // see mthom/scryer-prolog#3092 and rust-lang/rust#147126
-
 use crate::parser::ast::*;
 
+use crate::arena::stream_layout::*;
 use crate::atom_table::*;
 use crate::forms::*;
-use crate::machine::loader::*;
-use crate::machine::machine_state::*;
-use crate::machine::streams::{Stream, StreamOptions};
 use crate::machine::ClauseType;
 use crate::machine::MachineStubGen;
+use crate::machine::loader::*;
+use crate::machine::machine_state::*;
 use crate::offset_table::*;
 
 use fxhash::FxBuildHasher;
 use indexmap::{IndexMap, IndexSet};
-use scryer_modular_bitfield::specifiers::*;
-use scryer_modular_bitfield::{bitfield, BitfieldSpecifier};
+use modular_bitfield::{Specifier, bitfield};
 
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
@@ -66,7 +62,7 @@ impl PartialOrd<Ref> for HeapCellValue {
     }
 }
 
-#[derive(BitfieldSpecifier, Copy, Clone, Debug, PartialEq)]
+#[derive(Specifier, Copy, Clone, Debug, PartialEq)]
 #[bits = 7]
 pub enum IndexPtrTag {
     DynamicUndefined = 0b1000101, // a predicate, declared as dynamic, whose location in code is as yet undefined.
@@ -85,7 +81,7 @@ pub struct IndexPtr {
 }
 
 impl IndexPtr {
-    #[inline(always)]
+    #[inline]
     pub(crate) fn dynamic_undefined() -> Self {
         IndexPtr::new()
             .with_p(0)
@@ -93,7 +89,7 @@ impl IndexPtr {
             .with_tag(IndexPtrTag::DynamicUndefined)
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn undefined() -> Self {
         IndexPtr::new()
             .with_p(0)
@@ -101,7 +97,7 @@ impl IndexPtr {
             .with_tag(IndexPtrTag::Undefined)
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn dynamic_index(p: usize) -> Self {
         IndexPtr::new()
             .with_p(p as u64)
@@ -109,7 +105,7 @@ impl IndexPtr {
             .with_tag(IndexPtrTag::DynamicIndex)
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn index(p: usize) -> Self {
         IndexPtr::new()
             .with_p(p as u64)
@@ -117,12 +113,12 @@ impl IndexPtr {
             .with_tag(IndexPtrTag::Index)
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn is_undefined(&self) -> bool {
         matches!(self.tag(), IndexPtrTag::Undefined)
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn is_dynamic_undefined(&self) -> bool {
         matches!(self.tag(), IndexPtrTag::DynamicUndefined)
     }
@@ -147,28 +143,28 @@ const_assert!(std::mem::align_of::<CodeIndex>() == 4);
 const_assert!(std::mem::align_of::<CodeIndex>() == 8);
 
 impl From<CodeIndex> for HeapCellValue {
-    #[inline(always)]
+    #[inline]
     fn from(idx: CodeIndex) -> HeapCellValue {
         HeapCellValue::from(idx.0)
     }
 }
 
 impl From<CodeIndexOffset> for CodeIndex {
-    #[inline(always)]
+    #[inline]
     fn from(offset: CodeIndexOffset) -> CodeIndex {
         CodeIndex(offset)
     }
 }
 
 impl From<CodeIndex> for CodeIndexOffset {
-    #[inline(always)]
+    #[inline]
     fn from(value: CodeIndex) -> CodeIndexOffset {
         value.0
     }
 }
 
 impl From<&'_ CodeIndex> for CodeIndexOffset {
-    #[inline(always)]
+    #[inline]
     fn from(value: &'_ CodeIndex) -> CodeIndexOffset {
         value.0
     }
@@ -180,17 +176,17 @@ impl CodeIndex {
         CodeIndex(code_index_tbl.build_with(ptr))
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn default(code_index_tbl: &mut CodeIndexTable) -> Self {
         CodeIndex::new(IndexPtr::undefined(), code_index_tbl)
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn set(&self, code_index_tbl: &mut CodeIndexTable, value: IndexPtr) {
         code_index_tbl.with_entry_mut(self.0, |idx| *idx = value);
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn replace(&self, code_index_tbl: &mut CodeIndexTable, value: IndexPtr) -> IndexPtr {
         code_index_tbl.with_entry_mut(self.0, |idx| std::mem::replace(idx, value))
     }
@@ -212,7 +208,7 @@ impl VarKey {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn is_anon(&self) -> bool {
         matches!(self, VarKey::AnonVar(_))
     }
@@ -236,6 +232,9 @@ pub(crate) type CodeDir = IndexMap<PredicateKey, CodeIndex, FxBuildHasher>;
 
 pub(crate) type GoalExpansionIndices = IndexSet<PredicateKey, FxBuildHasher>;
 
+pub(crate) type IndexingSpecDir =
+    IndexMap<PredicateKey, std::rc::Rc<Vec<IndexingSpec>>, FxBuildHasher>;
+
 #[derive(Debug)]
 pub struct IndexStore {
     pub(super) code_dir: CodeDir,
@@ -244,10 +243,28 @@ pub struct IndexStore {
     pub(super) global_variables: GlobalVarDir,
     pub(super) goal_expansion_indices: GoalExpansionIndices,
     pub(super) meta_predicates: MetaPredicateDir,
+    pub(super) indexing_specs: IndexingSpecDir,
     pub(super) modules: ModuleDir,
     pub(super) op_dir: OpDir,
     streams: StreamDir,
     stream_aliases: StreamAliasDir,
+}
+
+#[derive(Clone, Debug)]
+pub struct IndexingSpecs(Option<std::rc::Rc<Vec<IndexingSpec>>>);
+
+impl IndexingSpecs {
+    pub fn get(&self, idx: usize) -> IndexingSpec {
+        self.0
+            .as_ref()
+            .and_then(|array| array.get(idx).copied())
+            .unwrap_or_default()
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> Option<&[IndexingSpec]> {
+        self.0.as_ref().map(|specs| specs.as_slice())
+    }
 }
 
 impl IndexStore {
@@ -264,7 +281,7 @@ impl IndexStore {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn goal_expansion_defined(&self, key: PredicateKey, module_name: Atom) -> bool {
         let compilation_target = match module_name {
             atom!("user") => CompilationTarget::User,
@@ -295,7 +312,7 @@ impl IndexStore {
     ) -> Option<&mut PredicateSkeleton> {
         match compilation_target {
             CompilationTarget::User => self.extensible_predicates.get_mut(key),
-            CompilationTarget::Module(ref module_name) => {
+            CompilationTarget::Module(module_name) => {
                 if let Some(module) = self.modules.get_mut(module_name) {
                     module.extensible_predicates.get_mut(key)
                 } else {
@@ -312,7 +329,7 @@ impl IndexStore {
     ) -> Option<&PredicateSkeleton> {
         match compilation_target {
             CompilationTarget::User => self.extensible_predicates.get(key),
-            CompilationTarget::Module(ref module_name) => {
+            CompilationTarget::Module(module_name) => {
                 if let Some(module) = self.modules.get(module_name) {
                     module.extensible_predicates.get(key)
                 } else {
@@ -383,7 +400,7 @@ impl IndexStore {
     ) -> Option<PredicateSkeleton> {
         match compilation_target {
             CompilationTarget::User => self.extensible_predicates.swap_remove(key),
-            CompilationTarget::Module(ref module_name) => {
+            CompilationTarget::Module(module_name) => {
                 if let Some(module) = self.modules.get_mut(module_name) {
                     module.extensible_predicates.swap_remove(key)
                 } else {
@@ -416,7 +433,7 @@ impl IndexStore {
     ) -> Option<&Vec<MetaSpec>> {
         match compilation_target {
             CompilationTarget::User => self.meta_predicates.get(&(name, arity)),
-            CompilationTarget::Module(ref module_name) => match self.modules.get(module_name) {
+            CompilationTarget::Module(module_name) => match self.modules.get(module_name) {
                 Some(module) => module
                     .meta_predicates
                     .get(&(name, arity))
@@ -426,6 +443,31 @@ impl IndexStore {
         }
     }
 
+    pub(crate) fn get_indexing_specs(
+        &self,
+        name: Atom,
+        arity: usize,
+        compilation_target: CompilationTarget,
+    ) -> IndexingSpecs {
+        IndexingSpecs(match compilation_target {
+            CompilationTarget::User => self
+                .indexing_specs
+                .get(&(name, arity))
+                .map(std::rc::Rc::clone),
+            CompilationTarget::Module(module_name) => match self.modules.get(&module_name) {
+                Some(module) => module
+                    .indexing_specs
+                    .get(&(name, arity))
+                    .or_else(|| self.indexing_specs.get(&(name, arity)))
+                    .map(std::rc::Rc::clone),
+                None => self
+                    .indexing_specs
+                    .get(&(name, arity))
+                    .map(std::rc::Rc::clone),
+            },
+        })
+    }
+
     pub(crate) fn is_dynamic_predicate(&self, module_name: Atom, key: PredicateKey) -> bool {
         match module_name {
             atom!("user") => self
@@ -433,14 +475,16 @@ impl IndexStore {
                 .get(&key)
                 .map(|skeleton| skeleton.core.is_dynamic)
                 .unwrap_or(false),
-            _ => match self.modules.get(&module_name) {
-                Some(module) => module
-                    .extensible_predicates
-                    .get(&key)
-                    .map(|skeleton| skeleton.core.is_dynamic)
-                    .unwrap_or(false),
-                None => false,
-            },
+            _ => self
+                .modules
+                .get(&module_name)
+                .and_then(|module| {
+                    module
+                        .extensible_predicates
+                        .get(&key)
+                        .map(|skeleton| skeleton.core.is_dynamic)
+                })
+                .unwrap_or(false),
         }
     }
 
@@ -450,7 +494,7 @@ impl IndexStore {
         stub_name: Atom,
         stub_arity: usize,
     ) -> Result<(), MachineStubGen> {
-        if let Some(alias) = stream.options().get_alias() {
+        if let Some(alias) = stream.options.get_alias() {
             if self.stream_aliases.contains_key(&alias) {
                 return Err(Box::new(move |machine_st| {
                     machine_st.occupied_alias_permission_error(alias, stub_name, stub_arity)
@@ -466,7 +510,7 @@ impl IndexStore {
     }
 
     pub(crate) fn remove_stream(&mut self, stream: Stream) {
-        if let Some(alias) = stream.options().get_alias() {
+        if let Some(alias) = stream.options.get_alias() {
             debug_assert_eq!(self.stream_aliases.get(&alias), Some(&stream));
             assert!(!is_protected_alias(alias));
 
@@ -480,10 +524,10 @@ impl IndexStore {
         mut stream: Stream,
         callback: F,
     ) {
-        if let Some(prev_alias) = stream.options().get_alias() {
+        if let Some(prev_alias) = stream.options.get_alias() {
             debug_assert_eq!(self.stream_aliases.get(&prev_alias), Some(&stream));
         }
-        let options = stream.options_mut();
+        let options = &mut stream.options;
         let prev_alias = options.get_alias();
 
         callback(options);
@@ -542,10 +586,10 @@ impl IndexStore {
                 return;
             }
 
-            prev_stream.options_mut().set_alias_to_atom_opt(None);
+            prev_stream.options.set_alias_to_atom_opt(None);
         }
 
-        stream.options_mut().set_alias_to_atom_opt(Some(alias));
+        stream.options.set_alias_to_atom_opt(Some(alias));
 
         self.stream_aliases.insert(alias, stream);
         self.streams.insert(stream);

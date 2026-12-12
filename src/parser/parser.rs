@@ -2,11 +2,11 @@ use dashu::Integer;
 use dashu::Rational;
 use ordered_float::OrderedFloat;
 
-use crate::arena::*;
+use crate::arena::alloc::*;
+use crate::arena::opt_in_buf_reader::GraphemeRead;
 use crate::atom_table::*;
-use crate::offset_table::F64Offset;
+use crate::offset_table::*;
 use crate::parser::ast::*;
-use crate::parser::char_reader::*;
 use crate::parser::lexer::*;
 
 use std::cell::Cell;
@@ -22,6 +22,7 @@ enum TokenType {
     OpenList,          // '['
     OpenCurly,         // '{'
     HeadTailSeparator, // '|'
+    DoubleBar,         // '||'
     Comma,             // ','
     Close,
     CloseList,  // ']'
@@ -44,6 +45,7 @@ impl TokenType {
         matches!(
             self,
             TokenType::HeadTailSeparator
+                | TokenType::DoubleBar
                 | TokenType::OpenCT
                 | TokenType::Open
                 | TokenType::Close
@@ -73,11 +75,19 @@ pub(crate) fn as_partial_string(
             if let Some(c) = atom.as_char() {
                 c.to_string()
             } else {
-                return Err(Term::Cons(Cell::default(), Box::new(head), Box::new(tail)));
+                return Err(Term::ConsCell(
+                    Cell::default(),
+                    Box::new(head),
+                    Box::new(tail),
+                ));
             }
         }
         _ => {
-            return Err(Term::Cons(Cell::default(), Box::new(head), Box::new(tail)));
+            return Err(Term::ConsCell(
+                Cell::default(),
+                Box::new(head),
+                Box::new(tail),
+            ));
         }
     };
 
@@ -86,17 +96,17 @@ pub(crate) fn as_partial_string(
 
     loop {
         match &mut **tail_ref {
-            Term::Cons(_, prev, succ) => {
+            Term::ConsCell(_, prev, succ) => {
                 match prev.as_ref() {
                     Term::Literal(_, Literal::Atom(atom)) => {
                         if let Some(c) = atom.as_char() {
                             string.push(c);
                         } else {
-                            return Err(Term::Cons(Cell::default(), Box::new(head), orig_tail));
+                            return Err(Term::ConsCell(Cell::default(), Box::new(head), orig_tail));
                         }
                     }
                     _ => {
-                        tail = Term::Cons(
+                        tail = Term::ConsCell(
                             Cell::default(),
                             Box::new((**prev).clone()),
                             Box::new((**succ).clone()),
@@ -240,7 +250,7 @@ pub struct Parser<'a, R> {
     terms: Vec<Term>,
 }
 
-pub fn read_tokens<R: CharRead>(lexer: &mut Lexer<'_, R>) -> Result<Vec<Token>, ParserError> {
+pub fn read_tokens<R: GraphemeRead>(lexer: &mut Lexer<'_, R>) -> Result<Vec<Token>, ParserError> {
     let mut tokens = vec![];
 
     loop {
@@ -254,10 +264,7 @@ pub fn read_tokens<R: CharRead>(lexer: &mut Lexer<'_, R>) -> Result<Vec<Token>, 
                 }
             }
             Err(e) if e.is_unexpected_eof() && !tokens.is_empty() => {
-                return Err(ParserError::IncompleteReduction(
-                    lexer.line_num,
-                    lexer.col_num,
-                ));
+                return Err(lexer.incomplete_reduction());
             }
             Err(e) => {
                 return Err(e);
@@ -293,7 +300,7 @@ impl TokenType {
     }
 }
 
-impl<'a, R: CharRead> Parser<'a, R> {
+impl<'a, R: GraphemeRead> Parser<'a, R> {
     pub fn new(stream: R, machine_st: &'a mut MachineState) -> Self {
         Parser {
             lexer: Lexer::new(stream, machine_st),
@@ -312,9 +319,20 @@ impl<'a, R: CharRead> Parser<'a, R> {
         }
     }
 
+    fn replace_cons_tail(&self, mut list: &mut Term, new_tail: Term) {
+        while let Term::ConsCell(_cell, _head, tail) = list {
+            list = tail.as_mut();
+        }
+
+        if let Term::Literal(_, Literal::Atom(atom!("[]"))) = list {
+            *list = new_tail;
+        }
+    }
+
     fn get_term_name(&mut self, td: TokenDesc) -> Option<Atom> {
         match td.tt {
             TokenType::HeadTailSeparator => Some(atom!("|")),
+            TokenType::DoubleBar => Some(atom!("||")),
             TokenType::Comma => Some(atom!(",")),
             TokenType::Term => match self.terms.pop() {
                 Some(Term::Literal(_, Literal::Atom(atom))) => Some(atom),
@@ -329,41 +347,63 @@ impl<'a, R: CharRead> Parser<'a, R> {
     }
 
     fn push_binary_op(&mut self, td: TokenDesc, spec: Specifier) {
-        if let Some(arg2) = self.terms.pop() {
-            if let Some(name) = self.get_term_name(td) {
-                if let Some(arg1) = self.terms.pop() {
-                    let term = Term::Clause(Cell::default(), name, vec![arg1, arg2]);
-
-                    self.terms.push(term);
-                    self.stack.push(TokenDesc {
-                        tt: TokenType::Term,
-                        priority: td.priority,
-                        spec,
-                        unfold_bounds: 0,
-                    });
+        if let Some(arg2) = self.terms.pop()
+            && let Some(name) = self.get_term_name(td)
+            && let Some(mut arg1) = self.terms.pop()
+        {
+            let term = if name == atom!("||") {
+                match arg1 {
+                    Term::CompleteString(_, s) | Term::PartialString(_, s, _) => {
+                        if s.is_empty() {
+                            // Empty string collapses: ""||K => K
+                            arg2
+                        } else {
+                            // Create/extend partial string: "abc"||K => [a,b,c|K]
+                            Term::PartialString(Cell::default(), s, Box::new(arg2))
+                        }
+                    }
+                    Term::Literal(_, Literal::Atom(atom!("[]"))) => {
+                        // Empty string in codes mode: ""||K => K
+                        arg2
+                    }
+                    Term::ConsCell(_, _, _) => {
+                        self.replace_cons_tail(&mut arg1, arg2);
+                        arg1
+                    }
+                    _ => Term::Clause(Cell::default(), name, vec![arg1, arg2]),
                 }
-            }
+            } else {
+                Term::Clause(Cell::default(), name, vec![arg1, arg2])
+            };
+
+            self.terms.push(term);
+            self.stack.push(TokenDesc {
+                tt: TokenType::Term,
+                priority: td.priority,
+                spec,
+                unfold_bounds: 0,
+            });
         }
     }
 
     fn push_unary_op(&mut self, td: TokenDesc, spec: Specifier, assoc: OpDeclSpec) {
-        if let Some(mut arg1) = self.terms.pop() {
-            if let Some(mut name) = self.terms.pop() {
-                if assoc.is_postfix() {
-                    mem::swap(&mut arg1, &mut name);
-                }
+        if let Some(mut arg1) = self.terms.pop()
+            && let Some(mut name) = self.terms.pop()
+        {
+            if assoc.is_postfix() {
+                mem::swap(&mut arg1, &mut name);
+            }
 
-                if let Term::Literal(_, Literal::Atom(name)) = name {
-                    let term = Term::Clause(Cell::default(), name, vec![arg1]);
+            if let Term::Literal(_, Literal::Atom(name)) = name {
+                let term = Term::Clause(Cell::default(), name, vec![arg1]);
 
-                    self.terms.push(term);
-                    self.stack.push(TokenDesc {
-                        tt: TokenType::Term,
-                        priority: td.priority,
-                        spec,
-                        unfold_bounds: 0,
-                    });
-                }
+                self.terms.push(term);
+                self.stack.push(TokenDesc {
+                    tt: TokenType::Term,
+                    priority: td.priority,
+                    spec,
+                    unfold_bounds: 0,
+                });
             }
         }
     }
@@ -385,7 +425,7 @@ impl<'a, R: CharRead> Parser<'a, R> {
                 let mut list = Term::Literal(Cell::default(), Literal::Atom(atom!("[]")));
 
                 for c in s.as_str().chars().rev() {
-                    list = Term::Cons(
+                    list = Term::ConsCell(
                         Cell::default(),
                         Box::new(Term::Literal(
                             Cell::default(),
@@ -400,8 +440,10 @@ impl<'a, R: CharRead> Parser<'a, R> {
             }
             Token::String(s) => {
                 debug_assert!(self.lexer.machine_st.flags.double_quotes.is_chars());
-                self.terms
-                    .push(Term::CompleteString(Cell::default(), Rc::new(s)));
+                self.terms.push(Term::CompleteString(
+                    Cell::default(),
+                    Rc::new(s.to_string()),
+                ));
                 TokenType::Term
             }
             Token::Literal(c) => {
@@ -412,7 +454,8 @@ impl<'a, R: CharRead> Parser<'a, R> {
                 if v.trim() == "_" {
                     self.terms.push(Term::AnonVar);
                 } else {
-                    self.terms.push(Term::Var(Cell::default(), VarPtr::from(v)));
+                    self.terms
+                        .push(Term::Var(Cell::default(), VarPtr::from(v.to_string())));
                 }
 
                 TokenType::Term
@@ -422,6 +465,7 @@ impl<'a, R: CharRead> Parser<'a, R> {
             Token::Close => TokenType::Close,
             Token::OpenCT => TokenType::OpenCT,
             Token::HeadTailSeparator => TokenType::HeadTailSeparator,
+            Token::DoubleBar => TokenType::DoubleBar,
             Token::OpenList => TokenType::OpenList,
             Token::CloseList => TokenType::CloseList,
             Token::OpenCurly => TokenType::OpenCurly,
@@ -569,11 +613,11 @@ impl<'a, R: CharRead> Parser<'a, R> {
                         .push(Term::Clause(Cell::default(), name, subterms));
                 }
 
-                if let Some(&mut TokenDesc {
-                    ref mut tt,
-                    ref mut priority,
-                    ref mut spec,
-                    ref mut unfold_bounds,
+                if let Some(TokenDesc {
+                    tt,
+                    priority,
+                    spec,
+                    unfold_bounds,
                 }) = self.stack.last_mut()
                 {
                     if *spec == BTERM {
@@ -594,7 +638,7 @@ impl<'a, R: CharRead> Parser<'a, R> {
     }
 
     pub fn reset(&mut self) {
-        self.stack.clear()
+        self.stack.clear();
     }
 
     fn expand_comma_compacted_terms(&mut self, index: usize) -> usize {
@@ -657,6 +701,8 @@ impl<'a, R: CharRead> Parser<'a, R> {
                     continue;
                 }
                 return None;
+            } else if desc.tt == TokenType::DoubleBar {
+                return None;
             } else if desc.tt == TokenType::OpenList {
                 return Some(arity);
             } else if desc.tt != TokenType::Comma {
@@ -672,16 +718,16 @@ impl<'a, R: CharRead> Parser<'a, R> {
             return Ok(false);
         }
 
-        if let Some(ref mut td) = self.stack.last_mut() {
-            if td.tt == TokenType::OpenList {
-                td.spec = TERM;
-                td.tt = TokenType::Term;
-                td.priority = 0;
+        if let Some(td) = self.stack.last_mut()
+            && td.tt == TokenType::OpenList
+        {
+            td.spec = LIST_TERM;
+            td.tt = TokenType::Term;
+            td.priority = 0;
 
-                self.terms
-                    .push(Term::Literal(Cell::default(), Literal::Atom(atom!("[]"))));
-                return Ok(true);
-            }
+            self.terms
+                .push(Term::Literal(Cell::default(), Literal::Atom(atom!("[]"))));
+            return Ok(true);
         }
 
         self.reduce_op(1000);
@@ -700,12 +746,7 @@ impl<'a, R: CharRead> Parser<'a, R> {
         } else {
             let term = match self.terms.pop() {
                 Some(term) => term,
-                _ => {
-                    return Err(ParserError::IncompleteReduction(
-                        self.lexer.line_num,
-                        self.lexer.col_num,
-                    ))
-                }
+                _ => return Err(self.lexer.incomplete_reduction()),
             };
 
             if self.stack[idx].priority > 1000 {
@@ -718,16 +759,13 @@ impl<'a, R: CharRead> Parser<'a, R> {
         };
 
         if arity > self.terms.len() {
-            return Err(ParserError::IncompleteReduction(
-                self.lexer.line_num,
-                self.lexer.col_num,
-            ));
+            return Err(self.lexer.incomplete_reduction());
         }
 
         let idx = self.terms.len() - arity;
 
         let list = self.terms.drain(idx..).rev().fold(end_term, |acc, t| {
-            Term::Cons(Cell::default(), Box::new(t), Box::new(acc))
+            Term::ConsCell(Cell::default(), Box::new(t), Box::new(acc))
         });
 
         self.stack.truncate(list_len);
@@ -735,12 +773,12 @@ impl<'a, R: CharRead> Parser<'a, R> {
         self.stack.push(TokenDesc {
             tt: TokenType::Term,
             priority: 0,
-            spec: TERM,
+            spec: LIST_TERM,
             unfold_bounds: 0,
         });
 
         self.terms.push(match list {
-            Term::Cons(_, head, tail) => match as_partial_string(*head, *tail) {
+            Term::ConsCell(_, head, tail) => match as_partial_string(*head, *tail) {
                 Ok((string_buf, Some(tail))) => {
                     Term::PartialString(Cell::default(), Rc::new(string_buf), tail)
                 }
@@ -760,49 +798,43 @@ impl<'a, R: CharRead> Parser<'a, R> {
             return Ok(false);
         }
 
-        if let Some(ref mut td) = self.stack.last_mut() {
-            if td.tt == TokenType::OpenCurly {
-                td.tt = TokenType::Term;
-                td.priority = 0;
-                td.spec = TERM;
+        if let Some(td) = self.stack.last_mut()
+            && td.tt == TokenType::OpenCurly
+        {
+            td.tt = TokenType::Term;
+            td.priority = 0;
+            td.spec = TERM;
 
-                let term = Term::Literal(Cell::default(), Literal::Atom(atom!("{}")));
+            let term = Term::Literal(Cell::default(), Literal::Atom(atom!("{}")));
 
-                self.terms.push(term);
-                return Ok(true);
-            }
+            self.terms.push(term);
+            return Ok(true);
         }
 
         self.reduce_op(1201);
 
-        if self.stack.len() > 1 {
-            if let Some(td) = self.stack.pop() {
-                if let Some(ref mut oc) = self.stack.last_mut() {
-                    if td.tt != TokenType::Term {
-                        return Ok(false);
-                    }
+        if self.stack.len() > 1
+            && let Some(td) = self.stack.pop()
+            && let Some(oc) = self.stack.last_mut()
+        {
+            if td.tt != TokenType::Term {
+                return Ok(false);
+            }
 
-                    if oc.tt == TokenType::OpenCurly {
-                        oc.tt = TokenType::Term;
-                        oc.priority = 0;
-                        oc.spec = TERM;
+            if oc.tt == TokenType::OpenCurly {
+                oc.tt = TokenType::Term;
+                oc.priority = 0;
+                oc.spec = TERM;
 
-                        let term = match self.terms.pop() {
-                            Some(term) => term,
-                            _ => {
-                                return Err(ParserError::IncompleteReduction(
-                                    self.lexer.line_num,
-                                    self.lexer.col_num,
-                                ))
-                            }
-                        };
+                let term = match self.terms.pop() {
+                    Some(term) => term,
+                    _ => return Err(self.lexer.incomplete_reduction()),
+                };
 
-                        self.terms
-                            .push(Term::Clause(Cell::default(), atom!("{}"), vec![term]));
+                self.terms
+                    .push(Term::Clause(Cell::default(), atom!("{}"), vec![term]));
 
-                        return Ok(true);
-                    }
-                }
+                return Ok(true);
             }
         }
 
@@ -914,25 +946,24 @@ impl<'a, R: CharRead> Parser<'a, R> {
         Negator: Fn(N, &mut Arena) -> N,
         ToLiteral: Fn(N) -> Literal,
     {
-        if let Some(desc) = self.stack.last().cloned() {
-            if let Some(term) = self.terms.last().cloned() {
-                match term {
-                    Term::Literal(_, Literal::Atom(name))
-                        if name == atom!("-")
-                            && (is_prefix!(desc.spec) || is_negate!(desc.spec)) =>
-                    {
-                        self.stack.pop();
-                        self.terms.pop();
+        if let Some(desc) = self.stack.last().cloned()
+            && let Some(term) = self.terms.last().cloned()
+        {
+            match term {
+                Term::Literal(_, Literal::Atom(name))
+                    if name == atom!("-") && (is_prefix!(desc.spec) || is_negate!(desc.spec)) =>
+                {
+                    self.stack.pop();
+                    self.terms.pop();
 
-                        let arena = &mut self.lexer.machine_st.arena;
-                        let literal = constr(negator(n, arena));
+                    let arena = &mut self.lexer.machine_st.arena;
+                    let literal = constr(negator(n, arena));
 
-                        self.shift(Token::Literal(literal), 0, TERM);
+                    self.shift(Token::Literal(literal), 0, TERM);
 
-                        return;
-                    }
-                    _ => {}
+                    return;
                 }
+                _ => {}
             }
         }
 
@@ -972,10 +1003,7 @@ impl<'a, R: CharRead> Parser<'a, R> {
                 self.negate_number(n, negate_rat_rc, Literal::Rational)
             }
             Token::Literal(Literal::F64(_offset, n)) if n.is_infinite() => {
-                return Err(ParserError::InfiniteFloat(
-                    self.lexer.line_num,
-                    self.lexer.col_num,
-                ));
+                return Err(self.lexer.located_error(ParserErrorKind::InfiniteFloat));
             }
             Token::Literal(Literal::F64(offset, n)) => {
                 self.negate_number((offset, n), negate_f64, |(offset, n)| {
@@ -997,49 +1025,116 @@ impl<'a, R: CharRead> Parser<'a, R> {
             Token::OpenCT => self.shift(Token::OpenCT, 1300, DELIMITER),
             Token::Close => {
                 if !self.reduce_term() && !self.reduce_brackets() {
-                    return Err(ParserError::IncompleteReduction(
-                        self.lexer.line_num,
-                        self.lexer.col_num,
-                    ));
+                    return Err(self.lexer.incomplete_reduction());
                 }
             }
             Token::OpenList => self.shift(Token::OpenList, 1300, DELIMITER),
             Token::CloseList => {
                 if !self.reduce_list()? {
-                    return Err(ParserError::IncompleteReduction(
-                        self.lexer.line_num,
-                        self.lexer.col_num,
-                    ));
+                    return Err(self.lexer.incomplete_reduction());
                 }
             }
             Token::OpenCurly => self.shift(Token::OpenCurly, 1300, DELIMITER),
             Token::CloseCurly => {
                 if !self.reduce_curly()? {
-                    return Err(ParserError::IncompleteReduction(
-                        self.lexer.line_num,
-                        self.lexer.col_num,
-                    ));
+                    return Err(self.lexer.incomplete_reduction());
                 }
             }
             Token::HeadTailSeparator => {
-                /* '|' as an operator must have priority > 1000 and can only be infix.
-                 * See: http://www.complang.tuwien.ac.at/ulrich/iso-prolog/dtc2#Res_A78
-                 */
-                let (priority, spec) = get_op_desc(atom!("|"), op_dir)
-                    .map(|CompositeOpDesc { inf, spec, .. }| (inf, spec))
-                    .unwrap_or((1000, DELIMITER));
+                // Check if next token is also HeadTailSeparator (i.e., "| |" with space)
+                // This allows both "||" and "| |" syntax per spec
+                if matches!(self.tokens.last(), Some(Token::HeadTailSeparator)) {
+                    // Pop the second | and treat as DoubleBar
+                    self.tokens.pop();
 
-                let old_stack_len = self.stack.len();
+                    // Handle as DoubleBar - check validation constraints
+                    if let Some(last_stack) = self.stack.last() {
+                        if last_stack.tt == TokenType::Term && last_stack.spec == BTERM {
+                            return Err(self.lexer.incomplete_reduction());
+                        }
+                        if last_stack.tt == TokenType::Term && last_stack.spec == LIST_TERM {
+                            return Err(self.lexer.incomplete_reduction());
+                        }
+                    }
 
-                self.reduce_op(priority);
+                    // Check that the last term is a string literal (CompleteString, PartialString, or Cons from codes mode)
+                    // Must match the validation for compact || below
+                    let is_valid = if let Some(last_term) = self.terms.last() {
+                        match last_term {
+                            Term::CompleteString(_, _) => true,
+                            Term::PartialString(_, _, _) => true,
+                            Term::ConsCell(_, _, _) => true, // Allows codes mode: "abc" becomes [97,98,99]
+                            Term::Literal(_, Literal::Atom(atom)) if *atom == atom!("[]") => true, // Empty string in codes mode
+                            _ => false,
+                        }
+                    } else {
+                        false
+                    };
 
-                let new_stack_len = self.stack.len();
+                    if !is_valid {
+                        return Err(self.lexer.incomplete_reduction());
+                    }
 
-                if let Some(term_desc) = self.stack.last_mut() {
-                    term_desc.unfold_bounds = old_stack_len - new_stack_len;
+                    self.reduce_op(1);
+                    self.shift(Token::DoubleBar, 1, XFY as u32);
+                } else {
+                    // Handle as regular HeadTailSeparator
+                    /* '|' as an operator must have priority > 1000 and can only be infix.
+                     * See: http://www.complang.tuwien.ac.at/ulrich/iso-prolog/dtc2#Res_A78
+                     */
+                    let (priority, spec) = get_op_desc(atom!("|"), op_dir)
+                        .map(|CompositeOpDesc { inf, spec, .. }| (inf, spec))
+                        .unwrap_or((1000, DELIMITER));
+
+                    let old_stack_len = self.stack.len();
+
+                    self.reduce_op(priority);
+
+                    let new_stack_len = self.stack.len();
+
+                    if let Some(term_desc) = self.stack.last_mut() {
+                        term_desc.unfold_bounds = old_stack_len - new_stack_len;
+                    }
+
+                    self.shift(Token::HeadTailSeparator, priority, spec);
+                }
+            }
+            Token::DoubleBar => {
+                // Double bar operator only valid after string literals
+                // NOT valid after parenthesized expressions or variables
+
+                // Check that the last stack element is not from brackets or list syntax
+                if let Some(last_stack) = self.stack.last() {
+                    if last_stack.tt == TokenType::Term && last_stack.spec == BTERM {
+                        // Term came from parentheses like ("a"), reject it
+                        return Err(self.lexer.incomplete_reduction());
+                    }
+                    if last_stack.tt == TokenType::Term && last_stack.spec == LIST_TERM {
+                        // Term came from list syntax like [a,b,c], reject it
+                        return Err(self.lexer.incomplete_reduction());
+                    }
                 }
 
-                self.shift(Token::HeadTailSeparator, priority, spec);
+                // Check that the last term is a string literal (CompleteString, PartialString, or Cons from codes mode)
+                // NOT arbitrary lists like [1,2,3] or variables from list syntax
+                let is_valid = if let Some(last_term) = self.terms.last() {
+                    match last_term {
+                        Term::CompleteString(_, _) => true,
+                        Term::PartialString(_, _, _) => true,
+                        Term::ConsCell(_, _, _) => true, // Allows codes mode: "abc" becomes [97,98,99]
+                        Term::Literal(_, Literal::Atom(atom)) if *atom == atom!("[]") => true, // Empty string in codes mode
+                        _ => false,
+                    }
+                } else {
+                    false
+                };
+
+                if !is_valid {
+                    return Err(self.lexer.incomplete_reduction());
+                }
+
+                self.reduce_op(1);
+                self.shift(Token::DoubleBar, 1, XFY as u32);
             }
             Token::Comma => {
                 self.reduce_op(1000);
@@ -1051,12 +1146,8 @@ impl<'a, R: CharRead> Parser<'a, R> {
                 | Some(TokenType::OpenList)
                 | Some(TokenType::OpenCurly)
                 | Some(TokenType::HeadTailSeparator)
-                | Some(TokenType::Comma) => {
-                    return Err(ParserError::IncompleteReduction(
-                        self.lexer.line_num,
-                        self.lexer.col_num,
-                    ))
-                }
+                | Some(TokenType::DoubleBar)
+                | Some(TokenType::Comma) => return Err(self.lexer.incomplete_reduction()),
                 _ => {}
             },
         }
@@ -1066,12 +1157,12 @@ impl<'a, R: CharRead> Parser<'a, R> {
 
     #[inline]
     pub fn add_lines_read(&mut self, lines_read: usize) {
-        self.lexer.line_num += lines_read;
+        self.lexer.location.line += lines_read;
     }
 
     #[inline]
     pub fn lines_read(&self) -> usize {
-        self.lexer.line_num
+        self.lexer.location.line
     }
 
     // on success, returns the parsed term and the number of lines read.
@@ -1092,10 +1183,7 @@ impl<'a, R: CharRead> Parser<'a, R> {
         self.reduce_op(1400);
 
         if self.terms.len() > 1 || self.stack.len() > 1 {
-            return Err(ParserError::IncompleteReduction(
-                self.lexer.line_num,
-                self.lexer.col_num,
-            ));
+            return Err(self.lexer.incomplete_reduction());
         }
 
         match self.terms.pop() {
@@ -1103,16 +1191,10 @@ impl<'a, R: CharRead> Parser<'a, R> {
                 if self.terms.is_empty() {
                     Ok(term)
                 } else {
-                    Err(ParserError::IncompleteReduction(
-                        self.lexer.line_num,
-                        self.lexer.col_num,
-                    ))
+                    Err(self.lexer.incomplete_reduction())
                 }
             }
-            _ => Err(ParserError::IncompleteReduction(
-                self.lexer.line_num,
-                self.lexer.col_num,
-            )),
+            _ => Err(self.lexer.incomplete_reduction()),
         }
     }
 }

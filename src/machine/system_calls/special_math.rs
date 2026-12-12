@@ -1,5 +1,6 @@
-use crate::machine::Number;
 use crate::Machine;
+use crate::machine::Number;
+use crate::offset_table::OffsetTable;
 use ordered_float::OrderedFloat;
 use puruspe::beta::*;
 use puruspe::error::*;
@@ -26,42 +27,42 @@ macro_rules! return_f64_reg {
 }
 
 impl Machine {
-    #[inline(always)]
+    #[inline]
     pub(crate) fn erf(&mut self) {
         let x = number_as_f64!(self, 1);
         let erf_x = float_alloc!(erf(x), self.machine_st.arena);
         return_f64_reg!(self, erf_x, 2);
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn erfc(&mut self) {
         let x = number_as_f64!(self, 1);
         let erfc_x = float_alloc!(erfc(x), self.machine_st.arena);
         return_f64_reg!(self, erfc_x, 2);
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn inverf(&mut self) {
         let erf_x = number_as_f64!(self, 1);
         let x = float_alloc!(inverf(erf_x), self.machine_st.arena);
         return_f64_reg!(self, x, 2);
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn inverfc(&mut self) {
         let erfc_x = number_as_f64!(self, 1);
         let x = float_alloc!(inverfc(erfc_x), self.machine_st.arena);
         return_f64_reg!(self, x, 2);
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn gamma(&mut self) {
         let x = number_as_f64!(self, 1);
         let gamma_x = float_alloc!(gamma(x), self.machine_st.arena);
         return_f64_reg!(self, gamma_x, 2);
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn gammp(&mut self) {
         let a = number_as_f64!(self, 1);
         let x = number_as_f64!(self, 2);
@@ -69,7 +70,7 @@ impl Machine {
         return_f64_reg!(self, gammp_a_x, 3);
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn gammq(&mut self) {
         let a = number_as_f64!(self, 1);
         let x = number_as_f64!(self, 2);
@@ -77,7 +78,7 @@ impl Machine {
         return_f64_reg!(self, gammq_a_x, 3);
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn invgammp(&mut self) {
         let p = number_as_f64!(self, 1);
         let a = number_as_f64!(self, 2);
@@ -85,14 +86,14 @@ impl Machine {
         return_f64_reg!(self, x, 3);
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn ln_gamma(&mut self) {
         let x = number_as_f64!(self, 1);
         let ln_gamma_x = float_alloc!(ln_gamma(x), self.machine_st.arena);
         return_f64_reg!(self, ln_gamma_x, 2);
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn beta(&mut self) {
         let x = number_as_f64!(self, 1);
         let y = number_as_f64!(self, 2);
@@ -100,7 +101,7 @@ impl Machine {
         return_f64_reg!(self, beta_x_y, 3);
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn betai(&mut self) {
         let a = number_as_f64!(self, 1);
         let b = number_as_f64!(self, 2);
@@ -109,7 +110,7 @@ impl Machine {
         return_f64_reg!(self, betai_a_b_x, 4);
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn invbetai(&mut self) {
         let a = number_as_f64!(self, 1);
         let b = number_as_f64!(self, 2);

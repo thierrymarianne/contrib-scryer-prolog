@@ -1,5 +1,3 @@
-#![allow(unused_parens)] // see mthom/scryer-prolog#3092 and rust-lang/rust#147126
-
 use fxhash::FxBuildHasher;
 use indexmap::IndexSet;
 
@@ -9,14 +7,14 @@ use crate::machine::heap::*;
 use crate::machine::stack::*;
 use crate::types::*;
 
-use scryer_modular_bitfield::specifiers::*;
-use scryer_modular_bitfield::*;
+use modular_bitfield::specifiers::*;
+use modular_bitfield::*;
 
 use std::collections::BTreeMap;
 use std::mem;
 use std::ops::{IndexMut, Range};
 
-#[derive(BitfieldSpecifier, Copy, Clone, Debug)]
+#[derive(Specifier, Copy, Clone, Debug)]
 #[bits = 6]
 enum TrailRefTag {
     HeapCell = 0b001011,
@@ -38,28 +36,28 @@ struct TrailRef {
 }
 
 impl TrailRef {
-    #[inline(always)]
+    #[inline]
     fn heap_cell(h: usize) -> Self {
         TrailRef::new()
             .with_tag(TrailRefTag::HeapCell)
             .with_val(h as u64)
     }
 
-    #[inline(always)]
+    #[inline]
     fn stack_cell(h: usize) -> Self {
         TrailRef::new()
             .with_tag(TrailRefTag::StackCell)
             .with_val(h as u64)
     }
 
-    #[inline(always)]
+    #[inline]
     fn attr_var(h: usize) -> Self {
         TrailRef::new()
             .with_tag(TrailRefTag::AttrVar)
             .with_val(h as u64)
     }
 
-    #[inline(always)]
+    #[inline]
     fn pstr_loc(h: usize) -> Self {
         TrailRef::new()
             .with_tag(TrailRefTag::PStrLoc)
@@ -249,11 +247,12 @@ impl<T: CopierTarget> CopyTermState<T> {
             self.trail
                 .push((TrailRef::pstr_loc(pstr_loc_idx), old_cell));
 
-            let old_tail_idx = if (pstr_loc + offset + 1) % Heap::heap_cell_alignment() == 0 {
-                cell_index!(pstr_loc + offset) + 2
-            } else {
-                cell_index!(pstr_loc + offset) + 1
-            };
+            let old_tail_idx =
+                if (pstr_loc + offset + 1).is_multiple_of(Heap::heap_cell_alignment()) {
+                    cell_index!(pstr_loc + offset) + 2
+                } else {
+                    cell_index!(pstr_loc + offset) + 1
+                };
 
             let tail_cell = self.target[old_tail_idx];
 
@@ -386,7 +385,6 @@ impl<T: CopierTarget> CopyTermState<T> {
     }
 
     fn copy_var(&mut self, addr: HeapCellValue) -> Result<(), AllocError> {
-        let index = addr.get_value() as usize;
         let rd = self.target.deref(addr);
         let ra = self.target.store(rd);
 
@@ -399,6 +397,7 @@ impl<T: CopierTarget> CopyTermState<T> {
                 }
             }
             (HeapCellValueTag::Lis, h) => {
+                let index = rd.get_value() as usize;
                 if h >= self.old_h && self.target[index].get_mark_bit() {
                     *self.value_at_scan() = heap_loc_as_cell!(
                         if ra.get_forwarding_bit() {
@@ -488,7 +487,7 @@ impl<T: CopierTarget> CopyTermState<T> {
                         self.copy_list(h)
                     }
                 }
-                (HeapCellValueTag::AttrVar | HeapCellValueTag::Var) => {
+                (HeapCellValueTag::AttrVar | HeapCellValueTag::StackVar | HeapCellValueTag::Var) => {
                     self.copy_var(addr)
                 }
                 (HeapCellValueTag::Str, h) => {
@@ -594,10 +593,10 @@ mod tests {
         let mut writer = wam.machine_st.heap.reserve(4).unwrap();
 
         writer.write_with(|section| {
-            section.push_pstr("abc ");
+            section.push_pstr(b"abc ");
             section.push_cell(pstr_loc_as_cell!(heap_index!(2)));
 
-            section.push_pstr("def");
+            section.push_pstr(b"def");
             section.push_cell(pstr_loc_as_cell!(0));
         });
 
@@ -640,10 +639,10 @@ mod tests {
         let mut writer = wam.machine_st.heap.reserve(4).unwrap();
 
         writer.write_with(|section| {
-            section.push_pstr("abc ");
+            section.push_pstr(b"abc ");
             section.push_cell(pstr_loc_as_cell!(heap_index!(2) + 9));
 
-            section.push_pstr("defdefdefdef");
+            section.push_pstr(b"defdefdefdef");
             section.push_cell(pstr_loc_as_cell!(0));
         });
 
@@ -692,7 +691,7 @@ mod tests {
         let mut writer = wam.machine_st.heap.reserve(4).unwrap();
 
         writer.write_with(|section| {
-            section.push_pstr("012345678912345");
+            section.push_pstr(b"012345678912345");
             section.push_cell(pstr_loc_as_cell!(heap_index!(0)));
         });
 
@@ -722,7 +721,7 @@ mod tests {
         let mut writer = wam.machine_st.heap.reserve(4).unwrap();
 
         writer.write_with(|section| {
-            section.push_pstr("012345678912345");
+            section.push_pstr(b"012345678912345");
             section.push_cell(pstr_loc_as_cell!(heap_index!(0) + 9));
         });
 
@@ -759,7 +758,7 @@ mod tests {
         let mut writer = wam.machine_st.heap.reserve(4).unwrap();
 
         writer.write_with(|section| {
-            section.push_pstr("012345678912345");
+            section.push_pstr(b"012345678912345");
             section.push_cell(pstr_loc_as_cell!(heap_index!(0) + 7));
         });
 
@@ -799,7 +798,7 @@ mod tests {
         let mut writer = wam.machine_st.heap.reserve(4).unwrap();
 
         writer.write_with(|section| {
-            section.push_pstr("012345678912345");
+            section.push_pstr(b"012345678912345");
             section.push_cell(pstr_loc_as_cell!(heap_index!(0) + 12));
         });
 
