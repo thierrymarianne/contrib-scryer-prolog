@@ -266,3 +266,9 @@ fn discussion3359() {
 fn issue3370_current_predicate_call() {
     load_module_test("tests-pl/issue3370_current_predicate_call.pl", "");
 }
+
+#[test]
+#[cfg_attr(miri, ignore = "it takes too long to run")]
+fn late_binding_of_qualified_calls() {
+    load_module_test("tests-pl/late_binding_of_qualified_calls.pl", "hello\n");
+}

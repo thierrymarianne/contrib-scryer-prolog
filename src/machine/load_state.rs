@@ -723,11 +723,25 @@ impl<'a, LS: LoadState<'a>> Loader<'a, LS> {
         let code_index_tbl = &mut LS::machine_st(&mut self.payload).arena.code_index_tbl;
 
         if module_name == atom!("user") {
-            if let Some(ci) = self.wam_prelude.indices.code_dir.get(&key) {
-                *ci
-            } else {
-                CodeIndex::new(IndexPtr::undefined(), code_index_tbl)
-            }
+            // The index returned here is what a compiled call site holds on
+            // to, so it has to be user's canonical one for this key, even
+            // when the predicate is still undefined. Handing back a fresh,
+            // uninserted CodeIndex instead leaves the call site pointing at
+            // an index nothing will ever define, so a predicate asserted or
+            // consulted later never becomes callable from a clause body that
+            // was compiled before it existed -- while call/1 and catch/3,
+            // which resolve afresh, keep working and hide the breakage.
+            //
+            // A placeholder entry does not make the predicate visible:
+            // predicate_defined/3 tests `.local().is_some()`, so
+            // current_predicate/1 skips it on the ground, partial and
+            // enumerating paths alike.
+            *self
+                .wam_prelude
+                .indices
+                .code_dir
+                .entry(key)
+                .or_insert_with(|| CodeIndex::new(IndexPtr::undefined(), code_index_tbl))
         } else {
             self.get_or_insert_local_code_index(module_name, key)
         }
