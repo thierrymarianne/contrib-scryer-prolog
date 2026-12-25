@@ -63,9 +63,9 @@ test_json_int_float :-
 /*  Parsing is linear in the size of the document, not exponential in how deeply it nests.
     `pass_deep_nesting.json` is 283 bytes nested sixteen objects deep, every level holding the
     nested object and a sibling after it. Reading it takes under eight thousand inferences;
-    without the greedy member and element variants in `library(serialization/json)` it takes
-    more than ten million, because every member that is not the last one is parsed twice and
-    the repetition compounds with each level. The budget below is a statement about that
+    without the delimiter-indexed member and element clauses in `library(serialization/json)`
+    it takes more than ten million, because every member that is not the last one is parsed
+    twice and the repetition compounds with each level. The budget below is a statement about that
     difference, which is why it is an inference count and not a stopwatch. */
 test_json_nesting :-
     call_with_inference_limit(
