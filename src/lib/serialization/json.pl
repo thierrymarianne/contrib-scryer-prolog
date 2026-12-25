@@ -98,15 +98,16 @@ json_members_lazy([NextPair|Pairs], Key-Value) -->
 
 json_members_greedy(Pairs, Key-Value) -->
         json_member(Key, Value),
-        json_members_greedy_(Pairs).
+        ahead(Delimiter),
+        json_members_after(Delimiter, Pairs).
 
-json_members_greedy_(Pairs) -->
-        (   ahead(',') ->
-            ",",
-            json_members_greedy(Rest, NextPair),
-            { Pairs = [NextPair|Rest] }
-        ;   { Pairs = [] }
-        ).
+/*  A member is followed by a comma or by the end of the object, and by nothing else. Naming the delimiter
+    in the head leaves first argument indexing to pick the clause, so neither one is entered on the chance
+    that it might apply and no choice point is created to be committed away from afterwards. */
+json_members_after(',', [NextPair|Pairs]) -->
+        ",",
+        json_members_greedy(Pairs, NextPair).
+json_members_after('}', []) --> [].
 
 json_member(string(Key), Value) --> json_ws, json_string(Key), json_ws, ":", json_element(Value).
 
@@ -129,15 +130,13 @@ json_elements_lazy([NextValue|Values], Value) -->
 
 json_elements_greedy(Values, Value) -->
         json_element(Value),
-        json_elements_greedy_(Values).
+        ahead(Delimiter),
+        json_elements_after(Delimiter, Values).
 
-json_elements_greedy_(Values) -->
-        (   ahead(',') ->
-            ",",
-            json_elements_greedy(Rest, NextValue),
-            { Values = [NextValue|Rest] }
-        ;   { Values = [] }
-        ).
+json_elements_after(',', [NextValue|Values]) -->
+        ",",
+        json_elements_greedy(Values, NextValue).
+json_elements_after(']', []) --> [].
 
 json_element(Value) --> json_ws, json_value(Value), json_ws.
 
@@ -235,8 +234,8 @@ json_hex(15)    --> "F".
 */
 parsing, [C] --> [C], { nonvar(C) }.
 
-/* `ahead(C)` is `parsing` narrowed to one character: it succeeds when the next element is bound and is `C`,
-   and consumes nothing either way. The `nonvar/1` guard is what keeps it from binding an unbound tail. */
+/* `ahead(C)` is `parsing` reporting which character comes next rather than only that one does: it consumes
+   nothing, and its `nonvar/1` guard is what keeps it from binding an unbound tail. */
 ahead(C), [C] --> [C], { nonvar(C) }.
 
 json_number(Number) -->
