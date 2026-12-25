@@ -78,24 +78,66 @@ json_object([Pair|Pairs]) -->
     ```
     That's a logically equivalent and equally clean representation to the lagged argument. However, it leaves
     choice points, while using the lagged argument doesn't. For more info, watch: https://youtu.be/FZLofckPu4A?t=1737
-    */
-json_members([], Key-Value)               --> json_member(Key, Value).
-json_members([NextPair|Pairs], Key-Value) -->
+
+    While parsing, the list is unbound, so first argument indexing decides nothing and the clause order does:
+    the shortest list is tried first, and a member that turns out not to be the last one is parsed a second
+    time under the recursive clause. Nested objects multiply that repetition by their depth, so the greedy
+    variant settles the question from the delimiter instead -- a comma means another member follows. Generation
+    keeps the lazy variant, which enumerates lists shortest-first as before. */
+json_members(Pairs, Pair) -->
+        (   parsing ->
+            json_members_greedy(Pairs, Pair)
+        ;   json_members_lazy(Pairs, Pair)
+        ).
+
+json_members_lazy([], Key-Value)               --> json_member(Key, Value).
+json_members_lazy([NextPair|Pairs], Key-Value) -->
         json_member(Key, Value),
         ",",
-        json_members(Pairs, NextPair).
+        json_members_lazy(Pairs, NextPair).
+
+json_members_greedy(Pairs, Key-Value) -->
+        json_member(Key, Value),
+        json_members_greedy_(Pairs).
+
+json_members_greedy_(Pairs) -->
+        (   ahead(',') ->
+            ",",
+            json_members_greedy(Rest, NextPair),
+            { Pairs = [NextPair|Rest] }
+        ;   { Pairs = [] }
+        ).
 
 json_member(string(Key), Value) --> json_ws, json_string(Key), json_ws, ":", json_element(Value).
 
 json_array([])             --> "[", json_ws, "]".
 json_array([Value|Values]) --> "[", json_elements(Values, Value), "]".
 
-/* Also using a lagged argument with `json_elements//2` to take advantage of first-argument indexing */
-json_elements([], Value)                 --> json_element(Value).
-json_elements([NextValue|Values], Value) -->
+/* Also using a lagged argument with `json_elements//2` to take advantage of first-argument indexing, and the
+   same greedy-while-parsing treatment as `json_members//2` above, for the same reason. */
+json_elements(Values, Value) -->
+        (   parsing ->
+            json_elements_greedy(Values, Value)
+        ;   json_elements_lazy(Values, Value)
+        ).
+
+json_elements_lazy([], Value)                 --> json_element(Value).
+json_elements_lazy([NextValue|Values], Value) -->
         json_element(Value),
         ",",
-        json_elements(Values, NextValue).
+        json_elements_lazy(Values, NextValue).
+
+json_elements_greedy(Values, Value) -->
+        json_element(Value),
+        json_elements_greedy_(Values).
+
+json_elements_greedy_(Values) -->
+        (   ahead(',') ->
+            ",",
+            json_elements_greedy(Rest, NextValue),
+            { Values = [NextValue|Rest] }
+        ;   { Values = [] }
+        ).
 
 json_element(Value) --> json_ws, json_value(Value), json_ws.
 
@@ -192,6 +234,10 @@ json_hex(15)    --> "F".
     ```
 */
 parsing, [C] --> [C], { nonvar(C) }.
+
+/* `ahead(C)` is `parsing` narrowed to one character: it succeeds when the next element is bound and is `C`,
+   and consumes nothing either way. The `nonvar/1` guard is what keeps it from binding an unbound tail. */
+ahead(C), [C] --> [C], { nonvar(C) }.
 
 json_number(Number) -->
         (   parsing ->
