@@ -78,10 +78,23 @@ json_object([Pair|Pairs]) -->
     ```
     That's a logically equivalent and equally clean representation to the lagged argument. However, it leaves
     choice points, while using the lagged argument doesn't. For more info, watch: https://youtu.be/FZLofckPu4A?t=1737
-    */
-json_members([], Key-Value)               --> json_member(Key, Value).
-json_members([NextPair|Pairs], Key-Value) -->
+
+    The lagged argument only pays off once the list is bound, which is the case while generating. While
+    parsing it is unbound, indexing decides nothing, and the clause order would decide instead: the shortest
+    list first, so a member that turns out not to be the last is parsed once, rejected where the closing
+    brace is not, and parsed again -- repetition that nested objects multiply by their depth. Naming the
+    delimiter that follows a member gives indexing something bound to decide on in either direction. */
+json_members(Pairs, Key-Value) -->
         json_member(Key, Value),
+        peek(Delimiter),
+        json_members_after(Delimiter, Pairs).
+
+/*  A member is followed by a comma or by the end of the object, and by nothing else. While parsing, the
+    delimiter is bound and first argument indexing picks the clause. While generating it is not, so the
+    clauses are tried in order and the closing brace comes first, which offers the shortest member list
+    first as the lagged argument did. */
+json_members_after('}', []) --> [].
+json_members_after(',', [NextPair|Pairs]) -->
         ",",
         json_members(Pairs, NextPair).
 
@@ -90,10 +103,15 @@ json_member(string(Key), Value) --> json_ws, json_string(Key), json_ws, ":", jso
 json_array([])             --> "[", json_ws, "]".
 json_array([Value|Values]) --> "[", json_elements(Values, Value), "]".
 
-/* Also using a lagged argument with `json_elements//2` to take advantage of first-argument indexing */
-json_elements([], Value)                 --> json_element(Value).
-json_elements([NextValue|Values], Value) -->
+/* Also using a lagged argument with `json_elements//2` to take advantage of first-argument indexing, and the
+   same delimiter treatment as `json_members//2` above, for the same reason. */
+json_elements(Values, Value) -->
         json_element(Value),
+        peek(Delimiter),
+        json_elements_after(Delimiter, Values).
+
+json_elements_after(']', []) --> [].
+json_elements_after(',', [NextValue|Values]) -->
         ",",
         json_elements(Values, NextValue).
 
@@ -192,6 +210,11 @@ json_hex(15)    --> "F".
     ```
 */
 parsing, [C] --> [C], { nonvar(C) }.
+
+/* `peek(C)` reports which character comes next without consuming it. Unlike `parsing//0` it carries no
+   `nonvar/1` guard, so while generating it binds the open tail rather than failing on it, and the same
+   clause serves both directions. */
+peek(C), [C] --> [C].
 
 json_number(Number) -->
         (   parsing ->
