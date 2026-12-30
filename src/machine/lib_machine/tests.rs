@@ -716,3 +716,126 @@ fn errors_and_exceptions() {
         [Ok(LeafAnswer::Exception(Term::atom("a")))]
     );
 }
+
+#[test]
+fn set_output_user_output_restores_stdout() {
+    let mut machine = MachineBuilder::default().build();
+
+    machine.load_module_string(
+        "stream_test",
+        String::from(
+            r#"
+            set_output_user_output_restores_stdout :-
+                open('/tmp/scryer_set_output_test.txt', write, S),
+                set_output(S),
+                write('TO_FILE'), nl,
+                set_output(user_output),
+                write('BACK_ON_STDOUT'), nl,
+                close(S).
+            "#,
+        ),
+    );
+
+    let result = machine
+        .run_query("set_output_user_output_restores_stdout.")
+        .collect::<Result<Vec<_>, _>>();
+
+    assert!(result.is_ok(), "Query failed: {:?}", result);
+
+    std::thread::sleep(std::time::Duration::from_millis(100));
+
+    let content = std::fs::read_to_string("/tmp/scryer_set_output_test.txt")
+        .expect("Failed to read test output file");
+
+    assert!(
+        !content.contains("BACK_ON_STDOUT"),
+        "BUG: set_output(user_output) failed to restore stdout. \\
+         File: {:?}. Expected only 'TO_FILE'.",
+        content
+    );
+
+    assert!(
+        content.contains("TO_FILE"),
+        "File should contain TO_FILE. Content: {:?}",
+        content
+    );
+
+    let _ = std::fs::remove_file("/tmp/scryer_set_output_test.txt");
+}
+
+#[test]
+fn set_input_user_input_restores_stdin() {
+    let mut machine = MachineBuilder::default().build();
+
+    machine.load_module_string(
+        "stream_test",
+        String::from(
+            r#"
+            set_input_user_input_restores_stdin :-
+                open('/tmp/scryer_set_input_test.txt', write, W),
+                write(W, 'test_data.'), nl(W),
+                close(W),
+                open('/tmp/scryer_set_input_test.txt', read, R),
+                set_input(R),
+                current_input(During),
+                set_input(user_input),
+                current_input(After),
+                During \= After.
+            "#,
+        ),
+    );
+
+    let result = machine
+        .run_query("set_input_user_input_restores_stdin.")
+        .collect::<Result<Vec<_>, _>>();
+
+    assert!(result.is_ok(), "Query error: {:?}", result);
+
+    let answers: Vec<_> = result.unwrap();
+    assert_eq!(
+        answers,
+        [LeafAnswer::True],
+        "BUG: set_input(user_input) failed to restore stdin. \
+         Expected [LeafAnswer::True], got: {:?}",
+        answers
+    );
+
+    let _ = std::fs::remove_file("/tmp/scryer_set_input_test.txt");
+}
+
+#[test]
+fn close_standard_streams_protected() {
+    let mut machine = MachineBuilder::default().build();
+
+    machine.load_module_string(
+        "stream_test",
+        String::from(
+            r#"
+            close_stdout_after_redirect_protected :-
+                current_output(OrigStdout),
+                open('/tmp/scryer_close_test.txt', write, S),
+                set_output(S),
+                catch(close(OrigStdout), _, fail),
+                catch(write(OrigStdout, 'STILL_OPEN'), _, fail),
+                close(S).
+            "#,
+        ),
+    );
+
+    let result = machine
+        .run_query("close_stdout_after_redirect_protected.")
+        .collect::<Result<Vec<_>, _>>();
+
+    assert!(result.is_ok(), "Query error: {:?}", result);
+
+    let answers: Vec<_> = result.unwrap();
+    assert_eq!(
+        answers,
+        [LeafAnswer::True],
+        "BUG: close/1 protection broken after set_output redirect. \\
+         Expected [LeafAnswer::True], got: {:?}",
+        answers
+    );
+
+    let _ = std::fs::remove_file("/tmp/scryer_close_test.txt");
+}

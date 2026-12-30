@@ -17,3 +17,40 @@ realias_user_output :-
 set_output_alias :-
     set_output(user_error),
     write(user_output, hello). % Should write into stderr, not stdout
+
+set_output_user_output_restores_stdout :-
+    open('/tmp/scryer_set_output_test.txt', write, S),
+    set_output(S),
+    write('TO_FILE'), nl,
+    set_output(user_output),
+    write('BACK_ON_STDOUT'), nl,
+    close(S).
+
+?- set_output_user_output_restores_stdout.
+   true.
+
+set_input_user_input_restores_stdin :-
+    open('/tmp/scryer_set_input_test.txt', write, W),
+    write(W, 'test_data.'), nl(W),
+    close(W),
+    open('/tmp/scryer_set_input_test.txt', read, R),
+    set_input(R),
+    current_input(During),
+    set_input(user_input),
+    current_input(After),
+    During \= After,
+    close(R).
+
+?- set_input_user_input_restores_stdin.
+   true.
+
+close_stdout_after_redirect_protected :-
+    current_output(OrigStdout),
+    open('/tmp/scryer_close_test.txt', write, S),
+    set_output(S),
+    catch(close(OrigStdout), _, fail),
+    catch(write(OrigStdout, 'STILL_OPEN'), _, fail),
+    close(S).
+
+?- close_stdout_after_redirect_protected.
+   true.

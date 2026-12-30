@@ -3727,8 +3727,19 @@ impl Machine {
             stream.flush().unwrap(); // 8.11.6.1b)
         }
 
-        if stream == self.user_input || stream == self.user_output || stream.is_stderr() {
-            // stdin, stdout and stderr shouldn't be removed from the store, so return now
+        let has_protected_alias = stream
+            .options
+            .get_alias()
+            .map(|a| {
+                a == atom!("user_input") || a == atom!("user_output") || a == atom!("user_error")
+            })
+            .unwrap_or(false);
+
+        if stream == self.user_input
+            || stream == self.user_output
+            || stream.is_stderr()
+            || has_protected_alias
+        {
             return Ok(());
         }
 
@@ -6262,7 +6273,6 @@ impl Machine {
         }
 
         self.user_input = stream;
-        self.indices.set_stream(atom!("user_input"), stream);
         Ok(())
     }
 
@@ -6287,7 +6297,6 @@ impl Machine {
         }
 
         self.user_output = stream;
-        self.indices.set_stream(atom!("user_output"), stream);
         Ok(())
     }
 
