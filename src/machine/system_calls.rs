@@ -4529,22 +4529,25 @@ impl Machine {
 
             let warp_shutdown_clone = warp_shutdown.clone();
             let bound = match ssl_server {
-                Some((key, cert)) => warp::serve(serve)
-                    .tls()
-                    .key(key)
-                    .cert(cert)
-                    .try_bind_with_graceful_shutdown(addr, async move {
-                        warp_shutdown_clone.notified().await;
+                Some((key, cert)) => crate::http::tls_connections(addr, &key, &cert)
+                    .map(|incoming| {
+                        runtime.spawn(warp::serve(serve).serve_incoming_with_graceful_shutdown(
+                            incoming,
+                            async move {
+                                warp_shutdown_clone.notified().await;
+                            },
+                        ))
                     })
-                    .map(|(_addr, server)| runtime.spawn(server)),
+                    .is_ok(),
                 None => warp::serve(serve)
                     .try_bind_with_graceful_shutdown(addr, async move {
                         warp_shutdown_clone.notified().await;
                     })
-                    .map(|(_addr, server)| runtime.spawn(server)),
+                    .map(|(_addr, server)| runtime.spawn(server))
+                    .is_ok(),
             };
 
-            if bound.is_err() {
+            if !bound {
                 self.machine_st.fail = true;
                 return Ok(());
             }

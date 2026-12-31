@@ -32,7 +32,7 @@ ffi = ["dep:libffi"]
 repl = ["dep:crossterm", "dep:ctrlc", "dep:rustyline"]
 hostname = ["dep:hostname"]
 tls = ["dep:native-tls"]
-http = ["dep:warp", "dep:reqwest"]
+http = ["dep:warp", "dep:reqwest", "dep:tokio-rustls"]
 # crypto function that require non pure-rust dependencies
 crypto-full = ["dep:ring"]
 
@@ -111,7 +111,12 @@ native-tls = { version = "0.2.18", optional = true }
 reqwest = { version = "0.11.27", optional = true }
 rustyline = { version = "19.0.0", optional = true }
 tokio = { version = "1.54.1", features = ["full"] }
-warp = { version = "0.3.7", features = ["tls"], optional = true }
+tokio-rustls = { version = "0.26", default-features = false, features = [
+    "logging",
+    "ring",
+    "tls12",
+], optional = true }
+warp = { version = "0.3.7", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.4.3", features = ["wasm_js"] }
