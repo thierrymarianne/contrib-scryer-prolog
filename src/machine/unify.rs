@@ -270,32 +270,14 @@ pub(crate) trait Unifier: DerefMut<Target = MachineState> {
         // below, which reads the ArenaHeader word -- takes a SIGSEGV
         // and kills the whole process.
         //
-        // Real arena pointers on 64-bit systems live in ASLR regions
-        // (0x5555....., 0x7fff.....) -- always above 4 GiB. Anything
-        // below 4 GiB is either an inlined-atom payload or a heap index
-        // leaked into a Cons cell; treat it as a Var reference pointing
-        // to the raw index. That converts a SIGSEGV into a graceful
-        // Prolog-level outcome catch/3 can handle.
-        //
-        // ConsPtr stores the pointer address directly (no NICHE_SHIFT),
-        // so get_ptr() returns the raw heap index unchanged for bogus
-        // Cons cells.
+        // A real arena pointer cannot land below LOWEST_ARENA_ADDRESS,
+        // and it is always aligned to the ArenaHeader layout. Where
+        // ConsPtr shifts the address, any payload decodes to an
+        // aligned one, and only the floor tells. The payload carries
+        // no usable meaning, so unification fails.
         let raw = cons_ptr.get_ptr() as usize;
 
-        #[cfg(target_pointer_width = "64")]
-        const PLAUSIBLE_MIN: usize = 0x1_0000_0000;
-        #[cfg(not(target_pointer_width = "64"))]
-        const PLAUSIBLE_MIN: usize = 0x10000;
-
-        if raw < PLAUSIBLE_MIN {
-            let heap_index = raw;
-            let recovered_var = heap_loc_as_cell!(heap_index);
-            self.pdl.push((recovered_var, value));
-            return;
-        }
-
-        // Keep the alignment check for any other corruption mode.
-        if raw % core::mem::align_of::<ArenaHeader>() != 0 {
+        if raw < LOWEST_ARENA_ADDRESS || raw % core::mem::align_of::<ArenaHeader>() != 0 {
             self.fail = true;
             return;
         }
@@ -576,6 +558,21 @@ impl<U: Unifier> Unifier for CompositeUnifierForOccursCheckWithError<U> {
     }
 }
 
+/// No allocation lives below this address: macOS reserves the first 4 GiB of
+/// a 64-bit process, and on Linux the heap follows the executable, whose image
+/// ends well above 4 MiB. Miri hands out low addresses of its own.
+const LOWEST_ARENA_ADDRESS: usize = if cfg!(all(target_pointer_width = "64", not(miri))) {
+    if cfg!(target_os = "macos") {
+        (1u64 << 32) as usize
+    } else if cfg!(target_os = "linux") {
+        0x40_0000
+    } else {
+        0x1_0000
+    }
+} else {
+    0x1_0000
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -590,54 +587,34 @@ mod tests {
     /// inside `unify_constant` when scryer dereferenced the payload
     /// as an `*const ArenaHeader`.
     ///
-    /// The improved guard uses PLAUSIBLE_MIN (4 GiB on 64-bit) to
-    /// detect bogus pointers. In this codebase ConsPtr stores the
-    /// pointer address directly (no NICHE_SHIFT), so for a bogus
-    /// Cons cell with 61-bit payload `p`, `get_ptr()` returns `p`
-    /// unchanged. Any value below 4 GiB is recovered: the guard
-    /// treats it directly as a heap index and retries unification
-    /// as a Var reference, turning a SIGSEGV into a graceful
-    /// Prolog-level outcome that catch/3 can handle.
-    ///
-    /// The test allocates two fresh unbound vars on top of whatever
-    /// MachineState::new() already placed on the heap, then crafts a
-    /// bogus Cons cell whose 61-bit payload equals the second var's
-    /// heap index. After recovery the guard re-unifies the two vars;
-    /// the whole cycle completes without crash and fail == false.
+    /// The payload decodes to 0x180e38, which is aligned but belongs
+    /// to no allocation: unification has to fail, not follow it.
+    #[cfg(all(
+        target_pointer_width = "64",
+        any(target_os = "macos", target_os = "linux"),
+        not(miri)
+    ))]
     #[test]
-    fn unify_constant_recovers_bogus_arena_ptr_below_plausible_min() {
+    fn unify_constant_rejects_bogus_arena_ptr() {
         let mut wam = MachineState::new();
 
-        // The heap may already contain cells from machine initialisation.
-        // Record the current top so we can append two fresh unbound vars.
-        let base = wam.heap.cell_len();
+        let var_loc = wam.heap.cell_len();
         wam.heap
-            .push_cell(heap_loc_as_cell!(base))
-            .expect("heap grow");
-        wam.heap
-            .push_cell(heap_loc_as_cell!(base + 1))
+            .push_cell(heap_loc_as_cell!(var_loc))
             .expect("heap grow");
 
-        let var_loc = base;
+        let bogus_cons = HeapCellValue::build_with(HeapCellValueTag::Cons, 0x301c7);
 
-        // ConsPtr stores the address directly (no NICHE_SHIFT), so
-        // get_ptr() returns the payload unchanged as a pointer address.
-        // Choose payload = base + 1 so the recovery lands on the second
-        // fresh var, well below PLAUSIBLE_MIN for any realistic heap size.
-        let payload = (base + 1) as u64;
-        let bogus_cons = HeapCellValue::build_with(HeapCellValueTag::Cons, payload);
-
-        // The PDL holds the pending pairs; the bogus Cons cell goes in
-        // as s1 so it is the one that exercises the `Cons` arm.
+        // The bogus Cons cell comes first in the pair, to be `s1` and
+        // exercise the `Cons` arm of unify_internal.
         wam.pdl.push((bogus_cons, heap_loc_as_cell!(var_loc)));
 
         let mut unifier = DefaultUnifier::from(&mut wam);
         unifier.unify_internal();
 
         assert!(
-            !wam.fail,
-            "recovery must bind the vars and complete without fail \
-             for a bogus Cons pointer below PLAUSIBLE_MIN"
+            wam.fail,
+            "unify_constant must reject a bogus arena pointer instead of dereferencing it"
         );
     }
 }
